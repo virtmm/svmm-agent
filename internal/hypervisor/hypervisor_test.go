@@ -1,0 +1,30 @@
+package hypervisor_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/propedeutica/svmm-agent/internal/hypervisor"
+)
+
+func TestUnsupportedRefusesEverything(t *testing.T) {
+	var hv hypervisor.Hypervisor = hypervisor.Unsupported{}
+	ctx := context.Background()
+
+	if _, err := hv.Registration(ctx); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("Registration = %v", err)
+	}
+	if _, err := hv.ListVMs(ctx); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("ListVMs = %v", err)
+	}
+	if _, err := hv.GetVM(ctx, "x"); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("GetVM = %v", err)
+	}
+	if err := hv.StartVM(ctx, "x"); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("StartVM = %v", err)
+	}
+	if err := hv.StopVM(ctx, "x", true); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("StopVM = %v", err)
+	}
+}

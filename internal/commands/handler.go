@@ -1,0 +1,138 @@
+// Package commands executes the commands the server sends and builds their results.
+package commands
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/propedeutica/svmm-agent/internal/hypervisor"
+	"github.com/propedeutica/svmm-proto/events"
+	cloudeventsv1 "github.com/propedeutica/svmm-proto/gen/go/io/cloudevents/v1"
+	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+)
+
+// DefaultTimeout bounds one command (the agent spec's command_timeout).
+const DefaultTimeout = 60 * time.Second
+
+// Outcome is what handling a command produced: the result to send, and what the
+// agent should report afterwards.
+type Outcome struct {
+	// CommandID is the id of the command answered; it goes in the result's correlation id.
+	CommandID string
+	Result    *agentv1.CommandResult
+	// ChangedVM is the UUID of a VM whose state may have changed (report it).
+	ChangedVM string
+	// Refresh asks for a full report (registration, all VMs, sync marker).
+	Refresh bool
+}
+
+// Handler runs commands against a hypervisor.
+type Handler struct {
+	hv      hypervisor.Hypervisor
+	timeout time.Duration
+}
+
+// New returns a handler. A zero timeout uses DefaultTimeout.
+func New(hv hypervisor.Hypervisor, timeout time.Duration) *Handler {
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	return &Handler{hv: hv, timeout: timeout}
+}
+
+// IsCommand reports whether the event is a command from the server (any type
+// under io.svmm.command., except results, which flow the other way).
+func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
+	switch ev.GetType() {
+	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh:
+		return true
+	}
+	return false
+}
+
+// Handle executes a command event. It always returns an Outcome: failures are
+// expressed in the result, never as a Go error, so the server always gets an answer.
+func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outcome {
+	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+	defer cancel()
+
+	out := Outcome{CommandID: ev.GetId()}
+	switch ev.GetType() {
+	case events.TypePing:
+		out.Result = h.ping(ev)
+	case events.TypeStartVM:
+		out.Result, out.ChangedVM = h.start(ctx, ev)
+	case events.TypeStopVM:
+		out.Result, out.ChangedVM = h.stop(ctx, ev)
+	case events.TypeFullRefresh:
+		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
+	default:
+		out.Result = failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, "unknown command "+ev.GetType())
+	}
+	return out
+}
+
+func (h *Handler) ping(ev *cloudeventsv1.CloudEvent) *agentv1.CommandResult {
+	cmd, err := events.ParsePing(ev)
+	if err != nil {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, err.Error())
+	}
+	res := success()
+	res.Data = map[string]string{"echo": cmd.GetEcho()}
+	return res
+}
+
+func (h *Handler) start(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseStartVM(ev)
+	if err != nil || cmd.GetVmUuid() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "start_vm needs a vm_uuid"), ""
+	}
+	if err := h.hv.StartVM(ctx, cmd.GetVmUuid()); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetVmUuid()
+}
+
+func (h *Handler) stop(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseStopVM(ev)
+	if err != nil || cmd.GetVmUuid() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "stop_vm needs a vm_uuid"), ""
+	}
+	if err := h.hv.StopVM(ctx, cmd.GetVmUuid(), cmd.GetForce()); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetVmUuid()
+}
+
+func (h *Handler) fullRefresh(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
+	if _, err := events.ParseFullRefresh(ev); err != nil {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, err.Error()), false
+	}
+	// Fail now, in the result, if there is nothing to report.
+	if _, err := h.hv.Registration(ctx); err != nil {
+		return fromError(err), false
+	}
+	return success(), true
+}
+
+func success() *agentv1.CommandResult {
+	return &agentv1.CommandResult{Status: agentv1.CommandResult_STATUS_OK}
+}
+
+func failure(code agentv1.CommandResult_ErrorCode, msg string) *agentv1.CommandResult {
+	return &agentv1.CommandResult{Status: agentv1.CommandResult_STATUS_ERROR, ErrorCode: code, Message: msg}
+}
+
+func fromError(err error) *agentv1.CommandResult {
+	switch {
+	case errors.Is(err, hypervisor.ErrNotFound):
+		return failure(agentv1.CommandResult_ERROR_CODE_NOT_FOUND, err.Error())
+	case errors.Is(err, hypervisor.ErrUnsupported):
+		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		return failure(agentv1.CommandResult_ERROR_CODE_TIMEOUT, "hypervisor did not answer in time")
+	default:
+		return failure(agentv1.CommandResult_ERROR_CODE_HYPERVISOR_ERROR, err.Error())
+	}
+}

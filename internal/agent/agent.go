@@ -1,16 +1,19 @@
-// Package agent runs the SVMM agent: it keeps a gRPC stream to the server and
-// sends CloudEvents (currently only heartbeats) over it.
+// Package agent runs the SVMM agent: it keeps a gRPC stream to the server, reports
+// the machine and its VMs, sends heartbeats and executes the server's commands.
 package agent
 
 import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
+	"github.com/propedeutica/svmm-agent/internal/commands"
+	"github.com/propedeutica/svmm-agent/internal/hypervisor"
 	"github.com/propedeutica/svmm-proto/events"
 	cloudeventsv1 "github.com/propedeutica/svmm-proto/gen/go/io/cloudevents/v1"
 	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
@@ -21,6 +24,8 @@ import (
 //	go build -ldflags "-X github.com/propedeutica/svmm-agent/internal/agent.Version=1.2.3"
 var Version = "dev"
 
+type stream = grpc.BidiStreamingClient[cloudeventsv1.CloudEvent, cloudeventsv1.CloudEvent]
+
 // Options configure an Agent.
 type Options struct {
 	AgentID           string
@@ -29,13 +34,20 @@ type Options struct {
 	// connection attempts. Zero values use 1s and 30s.
 	ReconnectMin time.Duration
 	ReconnectMax time.Duration
-	Logger       *zap.Logger
+	// Hypervisor is what the agent reports and controls. Nil means no hypervisor
+	// access: only heartbeats and ping work, other commands answer "unsupported".
+	Hypervisor hypervisor.Hypervisor
+	// CommandTimeout bounds one command. Zero uses commands.DefaultTimeout.
+	CommandTimeout time.Duration
+	Logger         *zap.Logger
 }
 
 // Agent is a gRPC SVMM agent.
 type Agent struct {
-	client agentv1.AgentServiceClient
-	opts   Options
+	client   agentv1.AgentServiceClient
+	opts     Options
+	handler  *commands.Handler
+	hypervis hypervisor.Hypervisor
 }
 
 // New creates an agent that talks to the server through client.
@@ -49,7 +61,11 @@ func New(client agentv1.AgentServiceClient, opts Options) *Agent {
 	if opts.Logger == nil {
 		opts.Logger = zap.NewNop()
 	}
-	return &Agent{client: client, opts: opts}
+	hv := opts.Hypervisor
+	if hv == nil {
+		hv = hypervisor.Unsupported{}
+	}
+	return &Agent{client: client, opts: opts, hypervis: hv, handler: commands.New(hv, opts.CommandTimeout)}
 }
 
 // Source is the CloudEvents source attribute of everything this agent sends.
@@ -80,30 +96,49 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 }
 
+// sender serialises sends: a gRPC stream must not be written from two goroutines,
+// and both the heartbeat loop and the command handler write to it.
+type sender struct {
+	mu sync.Mutex
+	s  stream
+}
+
+func (s *sender) send(ev *cloudeventsv1.CloudEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.s.Send(ev)
+}
+
 // session runs one stream until it fails or ctx is cancelled.
 func (a *Agent) session(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	stream, err := a.client.Connect(ctx)
+	st, err := a.client.Connect(ctx)
 	if err != nil {
 		return err
 	}
+	out := &sender{s: st}
 	a.opts.Logger.Info("connected to server", zap.String("source", a.Source()))
 
+	// Report first, so the server knows the host before anything else.
+	if err := a.announce(ctx, out); err != nil {
+		return err
+	}
+
 	recvErr := make(chan error, 1)
-	go func() { recvErr <- a.receive(stream) }()
+	go func() { recvErr <- a.receive(ctx, st, out) }()
 
 	// First heartbeat immediately, then on the interval.
 	ticker := time.NewTicker(a.opts.HeartbeatInterval)
 	defer ticker.Stop()
 	for {
-		if err := a.sendHeartbeat(stream); err != nil {
+		if err := a.sendHeartbeat(out); err != nil {
 			return err
 		}
 		select {
 		case <-ctx.Done():
-			_ = stream.CloseSend()
+			_ = st.CloseSend()
 			return ctx.Err()
 		case err := <-recvErr:
 			return err
@@ -112,26 +147,121 @@ func (a *Agent) session(ctx context.Context) error {
 	}
 }
 
-func (a *Agent) sendHeartbeat(stream grpc.BidiStreamingClient[cloudeventsv1.CloudEvent, cloudeventsv1.CloudEvent]) error {
+func (a *Agent) sendHeartbeat(out *sender) error {
 	ev, err := events.NewHeartbeat(a.Source(), Version, time.Now())
 	if err != nil {
 		return err
 	}
 	a.opts.Logger.Debug("sending heartbeat", zap.String("id", ev.GetId()))
-	return stream.Send(ev)
+	return out.send(ev)
 }
 
-// receive reads events from the server. Unknown types are logged and dropped so a
-// newer server never breaks an older agent.
-func (a *Agent) receive(stream grpc.BidiStreamingClient[cloudeventsv1.CloudEvent, cloudeventsv1.CloudEvent]) error {
+// announce sends the registration, one event per VM and the sync marker. An agent
+// without hypervisor access has nothing to report and skips it.
+func (a *Agent) announce(ctx context.Context, out *sender) error {
+	reg, err := a.hypervis.Registration(ctx)
+	if errors.Is(err, hypervisor.ErrUnsupported) {
+		a.opts.Logger.Debug("no hypervisor access, not reporting")
+		return nil
+	}
+	if err != nil {
+		// Report what we can; the server keeps the last topology it has.
+		a.opts.Logger.Warn("cannot read the host", zap.Error(err))
+		return nil
+	}
+	reg.AgentVersion = Version
+
+	now := time.Now()
+	ev, err := events.NewRegistration(a.Source(), reg, now)
+	if err != nil {
+		return err
+	}
+	if err := out.send(ev); err != nil {
+		return err
+	}
+
+	vms, err := a.hypervis.ListVMs(ctx)
+	if err != nil {
+		a.opts.Logger.Warn("cannot list VMs", zap.Error(err))
+		return nil
+	}
+	uuids := make([]string, 0, len(vms))
+	for _, vm := range vms {
+		vm.Change = agentv1.Vm_CHANGE_ADDED
+		ev, err := events.NewVM(a.Source(), vm, now)
+		if err != nil {
+			return err
+		}
+		if err := out.send(ev); err != nil {
+			return err
+		}
+		uuids = append(uuids, vm.GetUuid())
+	}
+	done, err := events.NewVMSyncComplete(a.Source(), uuids, now)
+	if err != nil {
+		return err
+	}
+	return out.send(done)
+}
+
+// receive reads events from the server. Commands are executed one at a time and
+// answered; unknown types are logged and dropped so a newer server never breaks
+// an older agent.
+func (a *Agent) receive(ctx context.Context, st stream, out *sender) error {
 	for {
-		ev, err := stream.Recv()
+		ev, err := st.Recv()
 		if errors.Is(err, io.EOF) {
 			return io.EOF
 		}
 		if err != nil {
 			return err
 		}
-		a.opts.Logger.Info("ignoring unsupported event", zap.String("type", ev.GetType()), zap.String("id", ev.GetId()))
+		if !commands.IsCommand(ev) {
+			a.opts.Logger.Info("ignoring unsupported event", zap.String("type", ev.GetType()), zap.String("id", ev.GetId()))
+			continue
+		}
+		if err := a.runCommand(ctx, ev, out); err != nil {
+			return err
+		}
 	}
+}
+
+// runCommand executes one command, sends its result and then whatever it made
+// worth reporting. A send error means the stream is gone.
+func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, out *sender) error {
+	outcome := a.handler.Handle(ctx, cmd)
+	a.opts.Logger.Info("command handled",
+		zap.String("type", cmd.GetType()), zap.String("id", outcome.CommandID),
+		zap.String("status", outcome.Result.GetStatus().String()), zap.String("message", outcome.Result.GetMessage()))
+
+	ev, err := events.NewCommandResult(a.Source(), outcome.CommandID, outcome.Result, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := out.send(ev); err != nil {
+		return err
+	}
+
+	switch {
+	case outcome.Refresh:
+		return a.announce(ctx, out)
+	case outcome.ChangedVM != "":
+		return a.reportVM(ctx, out, outcome.ChangedVM)
+	}
+	return nil
+}
+
+// reportVM sends the current state of one VM (after a start or stop).
+func (a *Agent) reportVM(ctx context.Context, out *sender, uuid string) error {
+	vm, err := a.hypervis.GetVM(ctx, uuid)
+	if err != nil {
+		a.opts.Logger.Warn("cannot read VM after command", zap.String("vm", uuid), zap.Error(err))
+		return nil
+	}
+	vm.Change = agentv1.Vm_CHANGE_MODIFIED
+	ev, err := events.NewVM(a.Source(), vm, time.Now())
+	if err != nil {
+		return err
+	}
+	return out.send(ev)
 }

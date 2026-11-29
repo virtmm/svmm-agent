@@ -1,0 +1,76 @@
+// Command svmm-fake-agent is a development tool: it pretends to be a compute
+// node (no libvirt needed) so the SVMM server and UI can be tried out.
+//
+//	svmm-fake-agent -insecure -host-uuid host-1 -hostname kvm1 -vms 5
+//	svmm-fake-agent -insecure -host-uuid host-1 -hostname kvm1 -session -user alice -agent-id svma-host-1-alice
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+
+	"github.com/propedeutica/svmm-agent/internal/agent"
+	"github.com/propedeutica/svmm-agent/internal/fake"
+	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "svmm-fake-agent:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	var (
+		server   = flag.String("server", "localhost:50051", "SVMM gRPC address")
+		insec    = flag.Bool("insecure", false, "disable TLS (development only)")
+		agentID  = flag.String("agent-id", "svma-fake-1", "agent ID")
+		hostUUID = flag.String("host-uuid", "fake-host-1", "hardware UUID of the pretend machine")
+		hostname = flag.String("hostname", "fake-kvm", "host name")
+		session  = flag.Bool("session", false, "report a qemu:///session connection")
+		user     = flag.String("user", "", "session user")
+		vms      = flag.Int("vms", 3, "number of VMs to report")
+		interval = flag.Duration("heartbeat-interval", 30*time.Second, "heartbeat interval")
+	)
+	flag.Parse()
+
+	creds := credentials.NewTLS(nil)
+	if *insec {
+		creds = insecure.NewCredentials()
+	}
+	conn, err := grpc.NewClient(*server, grpc.WithTransportCredentials(creds))
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// The same agent code as the real binary, with an in-memory hypervisor: it
+	// reports the machine and VMs and executes ping, start_vm, stop_vm and full_refresh.
+	a := agent.New(agentv1.NewAgentServiceClient(conn), agent.Options{
+		AgentID:           *agentID,
+		HeartbeatInterval: *interval,
+		Hypervisor: fake.New(fake.Config{
+			AgentID: *agentID, HostUUID: *hostUUID, Hostname: *hostname,
+			Session: *session, User: *user, VMs: *vms,
+		}),
+	})
+	fmt.Printf("reporting %d VMs for host %s as %s (Ctrl-C to stop)\n", *vms, *hostUUID, *agentID)
+	if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}

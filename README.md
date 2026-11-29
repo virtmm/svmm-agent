@@ -21,6 +21,18 @@ make build
 There is no transport security or authentication yet, so TLS is on by default and
 `-insecure` (or `SVMM_INSECURE=true`) is needed to talk to a development server.
 
+## Trying the server without libvirt
+
+`make build` also builds `bin/svmm-fake-agent`, a development tool that reports a made-up
+machine and VMs (registration, one event per VM, sync-complete, then heartbeats):
+
+```
+./bin/svmm-fake-agent -server localhost:50051 -insecure -host-uuid host-1 -hostname kvm1 -vms 5
+# a second, session connection of the same machine:
+./bin/svmm-fake-agent -server localhost:50051 -insecure -agent-id svma-host-1-alice \
+  -host-uuid host-1 -hostname kvm1 -session -user alice -vms 2
+```
+
 ## Configuration
 
 Priority: flags > environment > defaults.
@@ -39,6 +51,26 @@ cmd/svmm-agent/        main: wiring only
 internal/config/       flags and environment
 internal/agent/        stream session, heartbeats, reconnect
 ```
+
+## Commands
+
+The server sends commands on the same stream; the agent answers each with exactly one
+`command.result` carrying the command's id. Implemented: `ping`, `start_vm`, `stop_vm` and
+`full_refresh` (message definitions in `svmm-proto`). After a `start_vm` or `stop_vm` the agent
+also reports the VM's new state, and after `full_refresh` it resends registration, every VM and
+the sync marker.
+
+The agent reaches the machine only through `internal/hypervisor.Hypervisor`
+(`Registration`, `ListVMs`, `GetVM`, `StartVM`, `StopVM`; start and stop must be idempotent):
+
+| Implementation | Used by | Notes |
+|---|---|---|
+| `hypervisor.Unsupported` | `svmm-agent` today | Reports nothing; `ping` works, other commands answer `unsupported`. |
+| `internal/fake` | `svmm-fake-agent`, tests | In-memory machine with VMs whose state changes on start/stop. |
+| libvirt (CGO) | not yet | The next step: implement the interface and pass it as `Options.Hypervisor` in `cmd/svmm-agent`. |
+
+`internal/commands` runs one command (with a 60 s timeout) and maps hypervisor errors to result
+codes; `internal/agent` wires it to the stream.
 
 ## Moving functionality
 
