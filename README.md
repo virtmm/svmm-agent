@@ -2,7 +2,7 @@
 
 The SVMM agent runs on a compute node and talks to the SVMM server over **gRPC**.
 The wire contract (CloudEvents carried on one bidirectional stream) lives in
-[svmm-proto](https://github.com/propedeutica/svmm-proto).
+[svmm-proto](https://github.com/virtmm/svmm-proto).
 
 **Status:** skeleton. The agent connects, sends a heartbeat on an interval and reconnects
 with exponential backoff. Libvirt functionality is being moved over piece by piece from
@@ -75,7 +75,7 @@ codes; `internal/agent` wires it to the stream.
 ## Moving functionality
 
 1. Define the message in `svmm-proto` (see its `docs/adding-a-message.md`) and tag a release.
-2. Bump the dependency here: `go get github.com/propedeutica/svmm-proto@vX.Y.Z`.
+2. Bump the dependency here: `go get github.com/virtmm/svmm-proto@vX.Y.Z`.
 3. Add the behaviour under `internal/` behind an interface (libvirt must be mockable) and
    handle the new event type in `internal/agent`.
 4. Keep test coverage at or above 80%.

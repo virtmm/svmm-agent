@@ -11,10 +11,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
-	"github.com/propedeutica/svmm-agent/internal/agent"
-	"github.com/propedeutica/svmm-proto/events"
-	cloudeventsv1 "github.com/propedeutica/svmm-proto/gen/go/io/cloudevents/v1"
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	"github.com/virtmm/svmm-agent/internal/agent"
+	"github.com/virtmm/svmm-proto/events"
+	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 // fakeServer records the events an agent sends and can drop connections.
@@ -79,6 +79,10 @@ func TestSendsHeartbeats(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- a.Run(ctx) }()
 
+	// An agent without libvirt still registers, first.
+	if _, err := events.ParseRegistration(next(t, srv.got)); err != nil {
+		t.Fatalf("expected a registration first: %v", err)
+	}
 	for range 3 {
 		ev := next(t, srv.got)
 		if ev.GetSource() != "svmm-agent/a1" {

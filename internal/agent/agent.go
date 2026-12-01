@@ -12,16 +12,16 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
-	"github.com/propedeutica/svmm-agent/internal/commands"
-	"github.com/propedeutica/svmm-agent/internal/hypervisor"
-	"github.com/propedeutica/svmm-proto/events"
-	cloudeventsv1 "github.com/propedeutica/svmm-proto/gen/go/io/cloudevents/v1"
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	"github.com/virtmm/svmm-agent/internal/commands"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-proto/events"
+	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 // Version is the agent version reported in heartbeats. Overridden at build time:
 //
-//	go build -ldflags "-X github.com/propedeutica/svmm-agent/internal/agent.Version=1.2.3"
+//	go build -ldflags "-X github.com/virtmm/svmm-agent/internal/agent.Version=1.2.3"
 var Version = "dev"
 
 type stream = grpc.BidiStreamingClient[cloudeventsv1.CloudEvent, cloudeventsv1.CloudEvent]
@@ -156,28 +156,39 @@ func (a *Agent) sendHeartbeat(out *sender) error {
 	return out.send(ev)
 }
 
-// announce sends the registration, one event per VM and the sync marker. An agent
-// without hypervisor access has nothing to report and skips it.
+// announce sends the registration, one event per VM and the sync marker. The
+// registration is always sent: when libvirt does not work it carries status
+// UNAVAILABLE and the reason, with no host and no VMs, so the server still knows
+// this agent is connected.
 func (a *Agent) announce(ctx context.Context, out *sender) error {
+	now := time.Now()
 	reg, err := a.hypervis.Registration(ctx)
-	if errors.Is(err, hypervisor.ErrUnsupported) {
-		a.opts.Logger.Debug("no hypervisor access, not reporting")
-		return nil
-	}
 	if err != nil {
-		// Report what we can; the server keeps the last topology it has.
-		a.opts.Logger.Warn("cannot read the host", zap.Error(err))
-		return nil
+		if errors.Is(err, hypervisor.ErrUnsupported) {
+			a.opts.Logger.Debug("no hypervisor access")
+		} else {
+			// The server keeps the last topology it has for this connection.
+			a.opts.Logger.Warn("cannot read the host", zap.Error(err))
+		}
+		reg = &agentv1.Registration{
+			LibvirtStatus: agentv1.Registration_LIBVIRT_STATUS_UNAVAILABLE,
+			LibvirtError:  err.Error(),
+		}
+	} else {
+		reg.LibvirtStatus = agentv1.Registration_LIBVIRT_STATUS_OK
+		reg.LibvirtError = ""
 	}
 	reg.AgentVersion = Version
 
-	now := time.Now()
 	ev, err := events.NewRegistration(a.Source(), reg, now)
 	if err != nil {
 		return err
 	}
 	if err := out.send(ev); err != nil {
 		return err
+	}
+	if reg.GetLibvirtStatus() != agentv1.Registration_LIBVIRT_STATUS_OK {
+		return nil
 	}
 
 	vms, err := a.hypervis.ListVMs(ctx)

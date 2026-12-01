@@ -21,6 +21,9 @@ type Config struct {
 	// Insecure disables TLS. Only for development: there is no transport
 	// security or authentication yet.
 	Insecure bool
+	// LibvirtURI is the libvirt connection, for example qemu:///system. Empty
+	// means the platform default (see libvirt.DefaultURI).
+	LibvirtURI string
 }
 
 // Defaults.
@@ -36,6 +39,7 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		AgentID:           getenv("AGENT_ID"),
 		HeartbeatInterval: DefaultHeartbeatInterval,
 		Insecure:          getenv("SVMM_INSECURE") == "true",
+		LibvirtURI:        getenv("LIBVIRT_URI"),
 	}
 	if v := getenv("HEARTBEAT_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -50,6 +54,7 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 	fs.StringVar(&cfg.AgentID, "agent-id", cfg.AgentID, "agent ID (default svma-<hostname>)")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", cfg.HeartbeatInterval, "heartbeat interval")
 	fs.BoolVar(&cfg.Insecure, "insecure", cfg.Insecure, "disable TLS (development only)")
+	fs.StringVar(&cfg.LibvirtURI, "libvirt-uri", cfg.LibvirtURI, "libvirt URI (default qemu:///system, qemu:///session on macOS)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}

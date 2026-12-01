@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/propedeutica/svmm-agent/internal/config"
+	"github.com/virtmm/svmm-agent/internal/config"
 )
 
 func host() (string, error) { return "h1", nil }

@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/propedeutica/svmm-agent/internal/fake"
-	"github.com/propedeutica/svmm-agent/internal/hypervisor"
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	"github.com/virtmm/svmm-agent/internal/fake"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 func newHV(vms int) *fake.Hypervisor {

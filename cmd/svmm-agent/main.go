@@ -14,9 +14,10 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 
-	"github.com/propedeutica/svmm-agent/internal/agent"
-	"github.com/propedeutica/svmm-agent/internal/config"
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	"github.com/virtmm/svmm-agent/internal/agent"
+	"github.com/virtmm/svmm-agent/internal/config"
+	"github.com/virtmm/svmm-agent/internal/libvirt"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 func main() {
@@ -51,12 +52,20 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	uri := cfg.LibvirtURI
+	if uri == "" {
+		uri = libvirt.DefaultURI()
+	}
+	hv := libvirt.New(uri, nil)
+	defer hv.Close()
+
 	a := agent.New(agentv1.NewAgentServiceClient(conn), agent.Options{
 		AgentID:           cfg.AgentID,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		Hypervisor:        hv,
 		Logger:            logger,
 	})
-	logger.Info("starting", zap.String("agent_id", cfg.AgentID), zap.String("server", cfg.ServerAddr), zap.String("version", agent.Version))
+	logger.Info("starting", zap.String("agent_id", cfg.AgentID), zap.String("server", cfg.ServerAddr), zap.String("version", agent.Version), zap.String("libvirt_uri", uri))
 	if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}

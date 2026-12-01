@@ -2,6 +2,7 @@ package agent_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -10,11 +11,12 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/test/bufconn"
 
-	"github.com/propedeutica/svmm-agent/internal/agent"
-	"github.com/propedeutica/svmm-agent/internal/fake"
-	"github.com/propedeutica/svmm-proto/events"
-	cloudeventsv1 "github.com/propedeutica/svmm-proto/gen/go/io/cloudevents/v1"
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	"github.com/virtmm/svmm-agent/internal/agent"
+	"github.com/virtmm/svmm-agent/internal/fake"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-proto/events"
+	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 // cmdServer plays the SVMM server: it records what the agent sends and pushes the
@@ -219,7 +221,14 @@ func TestWithoutHypervisorOnlyPingWorks(t *testing.T) {
 	srv := newCmdServer()
 	runAgent(t, srv, agent.Options{})
 
-	// Nothing to report: the first thing the server hears is the heartbeat.
+	// No libvirt: the agent registers as unavailable, without a host, then heartbeats.
+	reg, err := events.ParseRegistration(nextEvent(t, srv.got))
+	if err != nil {
+		t.Fatalf("expected a registration first: %v", err)
+	}
+	if reg.GetLibvirtStatus() != agentv1.Registration_LIBVIRT_STATUS_UNAVAILABLE || reg.GetHost() != nil || reg.GetLibvirtError() == "" {
+		t.Fatalf("registration = %v", reg)
+	}
 	if _, err := events.ParseHeartbeat(nextEvent(t, srv.got)); err != nil {
 		t.Fatalf("expected a heartbeat first: %v", err)
 	}
@@ -244,10 +253,45 @@ func TestWithoutHypervisorOnlyPingWorks(t *testing.T) {
 func TestUnknownServerEventsAreIgnored(t *testing.T) {
 	srv := newCmdServer()
 	runAgent(t, srv, agent.Options{})
+	nextEvent(t, srv.got) // registration
 	nextEvent(t, srv.got) // heartbeat
 
 	srv.cmds <- &cloudeventsv1.CloudEvent{Id: "x", Source: "svmm-server", SpecVersion: "1.0", Type: "io.svmm.something.new.v9"}
 	ping, _ := events.NewPing("still here", time.Now())
 	srv.cmds <- ping
 	nextResult(t, srv.got, ping.GetId())
+}
+
+// brokenHypervisor is libvirt that is installed but not answering.
+type brokenHypervisor struct{ hypervisor.Unsupported }
+
+func (brokenHypervisor) Registration(context.Context) (*agentv1.Registration, error) {
+	return nil, errors.New("failed to connect to the hypervisor")
+}
+
+func TestLibvirtErrorIsReportedWithItsReason(t *testing.T) {
+	srv := newCmdServer()
+	runAgent(t, srv, agent.Options{Hypervisor: brokenHypervisor{}})
+
+	reg, err := events.ParseRegistration(nextEvent(t, srv.got))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.GetLibvirtStatus() != agentv1.Registration_LIBVIRT_STATUS_UNAVAILABLE ||
+		reg.GetLibvirtError() != "failed to connect to the hypervisor" || reg.GetHost() != nil {
+		t.Fatalf("registration = %v", reg)
+	}
+}
+
+func TestWorkingLibvirtIsReportedOKWithHost(t *testing.T) {
+	srv := newCmdServer()
+	runAgent(t, srv, agent.Options{Hypervisor: fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "k"})})
+
+	reg, err := events.ParseRegistration(nextEvent(t, srv.got))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.GetLibvirtStatus() != agentv1.Registration_LIBVIRT_STATUS_OK || reg.GetHost().GetUuid() != "h1" {
+		t.Fatalf("registration = %v", reg)
+	}
 }

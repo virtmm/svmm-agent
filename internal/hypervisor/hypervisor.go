@@ -7,7 +7,7 @@ import (
 	"context"
 	"errors"
 
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 var (

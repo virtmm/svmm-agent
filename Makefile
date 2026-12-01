@@ -1,5 +1,5 @@
 VERSION ?= dev
-LDFLAGS := -X github.com/propedeutica/svmm-agent/internal/agent.Version=$(VERSION)
+LDFLAGS := -X github.com/virtmm/svmm-agent/internal/agent.Version=$(VERSION)
 
 .PHONY: build test lint
 build:

@@ -6,10 +6,10 @@ import (
 	"errors"
 	"time"
 
-	"github.com/propedeutica/svmm-agent/internal/hypervisor"
-	"github.com/propedeutica/svmm-proto/events"
-	cloudeventsv1 "github.com/propedeutica/svmm-proto/gen/go/io/cloudevents/v1"
-	agentv1 "github.com/propedeutica/svmm-proto/gen/go/svmm/agent/v1"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-proto/events"
+	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 // DefaultTimeout bounds one command (the agent spec's command_timeout).

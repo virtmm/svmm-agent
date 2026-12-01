@@ -1,11 +1,13 @@
-module github.com/propedeutica/svmm-agent
+module github.com/virtmm/svmm-agent
 
 go 1.26.0
 
 require (
-	github.com/propedeutica/svmm-proto v0.0.0
+	github.com/virtmm/svmm-proto v0.0.0
 	go.uber.org/zap v1.28.0
 	google.golang.org/grpc v1.85.0
+	google.golang.org/protobuf v1.36.12
+	libvirt.org/go/libvirt v1.12009.0
 )
 
 require (
@@ -15,9 +17,8 @@ require (
 	golang.org/x/sys v0.48.0 // indirect
 	golang.org/x/text v0.42.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260817212433-ac3dfec99bb1 // indirect
-	google.golang.org/protobuf v1.36.12 // indirect
 )
 
 // Local development only. Remove this line once svmm-proto is published and
-// pin a release tag: go get github.com/propedeutica/svmm-proto@v0.1.0
-replace github.com/propedeutica/svmm-proto => ../svmm-proto
+// pin a release tag: go get github.com/virtmm/svmm-proto@v0.1.0
+replace github.com/virtmm/svmm-proto => ../svmm-proto

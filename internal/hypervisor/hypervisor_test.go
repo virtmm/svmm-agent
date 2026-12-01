@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/propedeutica/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
 )
 
 func TestUnsupportedRefusesEverything(t *testing.T) {
