@@ -45,7 +45,8 @@ func New(hv hypervisor.Hypervisor, timeout time.Duration) *Handler {
 // under io.svmm.command., except results, which flow the other way).
 func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	switch ev.GetType() {
-	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh:
+	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
+		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM:
 		return true
 	}
 	return false
@@ -65,6 +66,12 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.ChangedVM = h.start(ctx, ev)
 	case events.TypeStopVM:
 		out.Result, out.ChangedVM = h.stop(ctx, ev)
+	case events.TypeRebootVM:
+		out.Result, out.ChangedVM = vmAction(ctx, ev, "reboot_vm", events.ParseRebootVM, h.hv.RebootVM)
+	case events.TypePauseVM:
+		out.Result, out.ChangedVM = vmAction(ctx, ev, "pause_vm", events.ParsePauseVM, h.hv.PauseVM)
+	case events.TypeResumeVM:
+		out.Result, out.ChangedVM = vmAction(ctx, ev, "resume_vm", events.ParseResumeVM, h.hv.ResumeVM)
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:
@@ -105,6 +112,26 @@ func (h *Handler) stop(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agen
 	return success(), cmd.GetVmUuid()
 }
 
+// uuidCommand is the payload of the commands that only name a VM.
+type uuidCommand interface{ GetVmUuid() string }
+
+// vmAction runs a command whose only parameter is the VM UUID and returns its
+// result and the VM to report.
+func vmAction[T uuidCommand](
+	ctx context.Context, ev *cloudeventsv1.CloudEvent, name string,
+	parse func(*cloudeventsv1.CloudEvent) (T, error),
+	do func(context.Context, string) error,
+) (*agentv1.CommandResult, string) {
+	cmd, err := parse(ev)
+	if err != nil || cmd.GetVmUuid() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, name+" needs a vm_uuid"), ""
+	}
+	if err := do(ctx, cmd.GetVmUuid()); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetVmUuid()
+}
+
 func (h *Handler) fullRefresh(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
 	if _, err := events.ParseFullRefresh(ev); err != nil {
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, err.Error()), false
@@ -128,6 +155,8 @@ func fromError(err error) *agentv1.CommandResult {
 	switch {
 	case errors.Is(err, hypervisor.ErrNotFound):
 		return failure(agentv1.CommandResult_ERROR_CODE_NOT_FOUND, err.Error())
+	case errors.Is(err, hypervisor.ErrInvalidState):
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_STATE, err.Error())
 	case errors.Is(err, hypervisor.ErrUnsupported):
 		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):

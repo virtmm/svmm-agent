@@ -55,8 +55,10 @@ internal/agent/        stream session, heartbeats, reconnect
 ## Commands
 
 The server sends commands on the same stream; the agent answers each with exactly one
-`command.result` carrying the command's id. Implemented: `ping`, `start_vm`, `stop_vm` and
-`full_refresh` (message definitions in `svmm-proto`). After a `start_vm` or `stop_vm` the agent
+`command.result` carrying the command's id. Implemented: `ping`, `start_vm`, `stop_vm`,
+`reboot_vm`, `pause_vm`, `resume_vm` and `full_refresh` (message definitions in `svmm-proto`).
+A state the command does not allow (rebooting a VM that is shut off) fails with `INVALID_STATE`;
+pausing a paused VM and resuming a running one succeed. After a VM command the agent
 also reports the VM's new state, and after `full_refresh` it resends registration, every VM and
 the sync marker.
 

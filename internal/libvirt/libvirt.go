@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os/exec"
 	"os/user"
 	"runtime"
+	"sort"
 	"sync"
 	"time"
 
@@ -29,6 +31,10 @@ type Conn interface {
 	GetHostname() (string, error)
 	GetNodeInfo() (*lv.NodeInfo, error)
 	GetCapabilities() (string, error)
+	GetLibVersion() (uint32, error)
+	GetVersion() (uint32, error)
+	GetType() (string, error)
+	GetMaxVcpus(typeAttr string) (int, error)
 	ListDomains() ([]Domain, error)
 	LookupDomain(uuid string) (Domain, error)
 	IsAlive() (bool, error)
@@ -44,6 +50,9 @@ type Domain interface {
 	Create() error
 	Shutdown() error
 	Destroy() error
+	Reboot() error
+	Suspend() error
+	Resume() error
 	Free() error
 }
 
@@ -57,6 +66,9 @@ type Hypervisor struct {
 	uri  string
 	dial Dialer
 
+	// findTool locates a helper program on the host (exec.LookPath).
+	findTool func(string) (string, error)
+
 	mu   sync.Mutex
 	conn Conn
 }
@@ -69,7 +81,7 @@ func New(uri string, dial Dialer) *Hypervisor {
 	if dial == nil {
 		dial = Dial
 	}
-	return &Hypervisor{uri: uri, dial: dial}
+	return &Hypervisor{uri: uri, dial: dial, findTool: exec.LookPath}
 }
 
 // DefaultURI is the libvirt URI used when none is configured: the per-user
@@ -152,6 +164,7 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 			MemoryBytes: info.Memory << 10, // libvirt reports KiB
 			Nics:        nics(),
 		},
+		Capabilities: h.capabilities(c, caps),
 	}
 	if reg.ConnectionType == agentv1.Registration_CONNECTION_TYPE_SESSION {
 		if u, err := user.Current(); err == nil {
@@ -159,6 +172,77 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 		}
 	}
 	return reg, nil
+}
+
+// SetToolFinder replaces how helper tools are looked up on the host (default
+// exec.LookPath). For tests.
+func (h *Hypervisor) SetToolFinder(find func(string) (string, error)) { h.findTool = find }
+
+// tools are the helper programs some features depend on; those found on the host
+// are reported as capabilities.
+var tools = []string{"qemu-img", "swtpm", "virtiofsd", "genisoimage", "xorriso", "virt-xml-validate"}
+
+// capabilities collects what the hypervisor offers. Every part is best effort: a
+// call that fails leaves its field empty, since a host that cannot say a version
+// is still usable.
+func (h *Hypervisor) capabilities(c Conn, caps string) *agentv1.HostCapabilities {
+	out := &agentv1.HostCapabilities{}
+	if v, err := c.GetLibVersion(); err == nil {
+		out.LibvirtVersion = formatVersion(v)
+	}
+	if v, err := c.GetVersion(); err == nil {
+		out.HypervisorVersion = formatVersion(v)
+	}
+	if t, err := c.GetType(); err == nil {
+		out.HypervisorType = t
+	}
+	if n, err := c.GetMaxVcpus(""); err == nil && n > 0 {
+		out.MaxVcpus = uint32(n)
+	}
+	out.HardwareVirtualization, out.GuestArchitectures = guests(caps)
+	for _, tool := range tools {
+		if _, err := h.findTool(tool); err == nil {
+			out.AvailableTools = append(out.AvailableTools, tool)
+		}
+	}
+	return out
+}
+
+// formatVersion turns libvirt's major*1000000 + minor*1000 + release into "M.m.r".
+func formatVersion(v uint32) string {
+	return fmt.Sprintf("%d.%d.%d", v/1000000, v/1000%1000, v%1000)
+}
+
+// guests reads the guest architectures from the capabilities XML and whether any
+// of them can run with hardware acceleration (kvm, or hvf on macOS).
+func guests(caps string) (hardware bool, archs []string) {
+	var doc struct {
+		Guests []struct {
+			Arch struct {
+				Name    string `xml:"name,attr"`
+				Domains []struct {
+					Type string `xml:"type,attr"`
+				} `xml:"domain"`
+			} `xml:"arch"`
+		} `xml:"guest"`
+	}
+	if err := xml.Unmarshal([]byte(caps), &doc); err != nil {
+		return false, nil
+	}
+	seen := map[string]bool{}
+	for _, g := range doc.Guests {
+		if n := g.Arch.Name; n != "" && !seen[n] {
+			seen[n] = true
+			archs = append(archs, n)
+		}
+		for _, d := range g.Arch.Domains {
+			if d.Type == "kvm" || d.Type == "hvf" {
+				hardware = true
+			}
+		}
+	}
+	sort.Strings(archs)
+	return hardware, archs
 }
 
 // ListVMs returns every defined domain with its raw XML.
@@ -222,6 +306,64 @@ func (h *Hypervisor) StopVM(_ context.Context, uuid string, force bool) error {
 		return d.Destroy()
 	}
 	return d.Shutdown()
+}
+
+// RebootVM asks a running VM to reboot.
+func (h *Hypervisor) RebootVM(_ context.Context, uuid string) error {
+	return h.withDomain(uuid, func(d Domain) error {
+		if !running(d) {
+			return hypervisor.ErrInvalidState
+		}
+		return d.Reboot()
+	})
+}
+
+// PauseVM suspends a running VM; pausing a paused VM is not an error.
+func (h *Hypervisor) PauseVM(_ context.Context, uuid string) error {
+	return h.withDomain(uuid, func(d Domain) error {
+		switch domainState(d) {
+		case lv.DOMAIN_PAUSED:
+			return nil
+		case lv.DOMAIN_RUNNING, lv.DOMAIN_BLOCKED:
+			return d.Suspend()
+		}
+		return hypervisor.ErrInvalidState
+	})
+}
+
+// ResumeVM resumes a paused VM; resuming a running VM is not an error.
+func (h *Hypervisor) ResumeVM(_ context.Context, uuid string) error {
+	return h.withDomain(uuid, func(d Domain) error {
+		switch domainState(d) {
+		case lv.DOMAIN_RUNNING, lv.DOMAIN_BLOCKED:
+			return nil
+		case lv.DOMAIN_PAUSED:
+			return d.Resume()
+		}
+		return hypervisor.ErrInvalidState
+	})
+}
+
+func (h *Hypervisor) withDomain(uuid string, fn func(Domain) error) error {
+	d, err := h.lookup(uuid)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Free() }()
+	return fn(d)
+}
+
+func domainState(d Domain) lv.DomainState {
+	info, err := d.Info()
+	if err != nil {
+		return lv.DOMAIN_NOSTATE
+	}
+	return info.State
+}
+
+func running(d Domain) bool {
+	s := domainState(d)
+	return s == lv.DOMAIN_RUNNING || s == lv.DOMAIN_BLOCKED
 }
 
 func (h *Hypervisor) lookup(uuid string) (Domain, error) {

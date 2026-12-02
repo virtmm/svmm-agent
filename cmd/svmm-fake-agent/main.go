@@ -59,7 +59,7 @@ func run() error {
 	defer stop()
 
 	// The same agent code as the real binary, with an in-memory hypervisor: it
-	// reports the machine and VMs and executes ping, start_vm, stop_vm and full_refresh.
+	// reports the machine and VMs and executes ping, start_vm, stop_vm, reboot_vm, pause_vm, resume_vm and full_refresh.
 	a := agent.New(agentv1.NewAgentServiceClient(conn), agent.Options{
 		AgentID:           *agentID,
 		HeartbeatInterval: *interval,

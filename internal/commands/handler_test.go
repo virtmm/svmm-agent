@@ -20,6 +20,7 @@ type mock struct {
 	started  []string
 	stopped  []string
 	forced   bool
+	calls    []string
 	regCalls int
 	block    bool
 }
@@ -42,6 +43,57 @@ func (m *mock) StopVM(_ context.Context, uuid string, force bool) error {
 	m.stopped = append(m.stopped, uuid)
 	m.forced = force
 	return m.err
+}
+
+func (m *mock) RebootVM(_ context.Context, uuid string) error {
+	m.calls = append(m.calls, "reboot:"+uuid)
+	return m.err
+}
+
+func (m *mock) PauseVM(_ context.Context, uuid string) error {
+	m.calls = append(m.calls, "pause:"+uuid)
+	return m.err
+}
+
+func (m *mock) ResumeVM(_ context.Context, uuid string) error {
+	m.calls = append(m.calls, "resume:"+uuid)
+	return m.err
+}
+
+func TestRebootPauseResumeCommands(t *testing.T) {
+	now := time.Now()
+	reboot, _ := events.NewRebootVM("vm-1", now)
+	pause, _ := events.NewPauseVM("vm-1", now)
+	resume, _ := events.NewResumeVM("vm-1", now)
+
+	m := &mock{}
+	h := commands.New(m, 0)
+	for _, ev := range []*cloudeventsv1.CloudEvent{reboot, pause, resume} {
+		if !commands.IsCommand(ev) {
+			t.Fatalf("%s is not recognised as a command", ev.GetType())
+		}
+		out := h.Handle(context.Background(), ev)
+		if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.ChangedVM != "vm-1" {
+			t.Fatalf("%s: %+v", ev.GetType(), out)
+		}
+	}
+	if got := m.calls; len(got) != 3 || got[0] != "reboot:vm-1" || got[1] != "pause:vm-1" || got[2] != "resume:vm-1" {
+		t.Fatalf("calls = %v", got)
+	}
+}
+
+func TestVMActionFailures(t *testing.T) {
+	ev, _ := events.NewRebootVM("", time.Now())
+	out := commands.New(&mock{}, 0).Handle(context.Background(), ev)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS {
+		t.Fatalf("empty uuid: %v", out.Result)
+	}
+
+	ev, _ = events.NewPauseVM("vm-1", time.Now())
+	out = commands.New(&mock{err: hypervisor.ErrInvalidState}, 0).Handle(context.Background(), ev)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_STATE || out.ChangedVM != "" {
+		t.Fatalf("invalid state: %+v", out)
+	}
 }
 
 func TestPingEchoes(t *testing.T) {

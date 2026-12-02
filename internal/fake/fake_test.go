@@ -85,3 +85,51 @@ func TestUnknownVMIsNotFound(t *testing.T) {
 		t.Errorf("StopVM = %v", err)
 	}
 }
+
+func TestRebootPauseResumeFollowTheState(t *testing.T) {
+	ctx := context.Background()
+	h := newHV(3) // vm 0 runs, vm 2 is shut off
+	vms, _ := h.ListVMs(ctx)
+	running, off := vms[0].GetUuid(), vms[2].GetUuid()
+	state := func(uuid string) agentv1.Vm_State {
+		vm, _ := h.GetVM(ctx, uuid)
+		return vm.GetState()
+	}
+
+	if err := h.RebootVM(ctx, running); err != nil || state(running) != agentv1.Vm_STATE_RUNNING {
+		t.Fatalf("reboot: %v, state %v", err, state(running))
+	}
+	if err := h.PauseVM(ctx, running); err != nil || state(running) != agentv1.Vm_STATE_PAUSED {
+		t.Fatalf("pause: %v, state %v", err, state(running))
+	}
+	if err := h.PauseVM(ctx, running); err != nil {
+		t.Fatalf("pausing twice: %v", err)
+	}
+	if err := h.RebootVM(ctx, running); !errors.Is(err, hypervisor.ErrInvalidState) {
+		t.Fatalf("reboot of a paused VM: %v", err)
+	}
+	if err := h.ResumeVM(ctx, running); err != nil || state(running) != agentv1.Vm_STATE_RUNNING {
+		t.Fatalf("resume: %v, state %v", err, state(running))
+	}
+	if err := h.ResumeVM(ctx, running); err != nil {
+		t.Fatalf("resuming twice: %v", err)
+	}
+
+	for name, fn := range map[string]func(context.Context, string) error{
+		"reboot": h.RebootVM, "pause": h.PauseVM, "resume": h.ResumeVM,
+	} {
+		if err := fn(ctx, off); !errors.Is(err, hypervisor.ErrInvalidState) {
+			t.Errorf("%s of a shut off VM: %v", name, err)
+		}
+		if err := fn(ctx, "nope"); !errors.Is(err, hypervisor.ErrNotFound) {
+			t.Errorf("%s of a missing VM: %v", name, err)
+		}
+	}
+}
+
+func TestRegistrationReportsCapabilities(t *testing.T) {
+	reg, _ := newHV(0).Registration(context.Background())
+	if reg.GetCapabilities().GetLibvirtVersion() == "" || !reg.GetCapabilities().GetHardwareVirtualization() {
+		t.Fatalf("capabilities = %v", reg.GetCapabilities())
+	}
+}

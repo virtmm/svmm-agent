@@ -99,6 +99,15 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 				{Name: "eno2", Mac: "02:00:00:00:00:02", LinkUp: false},
 			},
 		},
+		Capabilities: &agentv1.HostCapabilities{
+			LibvirtVersion:         "10.0.0",
+			HypervisorType:         "QEMU",
+			HypervisorVersion:      "8.2.0",
+			HardwareVirtualization: true,
+			MaxVcpus:               255,
+			GuestArchitectures:     []string{"aarch64", "x86_64"},
+			AvailableTools:         []string{"qemu-img", "swtpm"},
+		},
 	}, nil
 }
 
@@ -133,6 +142,46 @@ func (h *Hypervisor) StartVM(_ context.Context, uuid string) error {
 // graceful shutdown and a forced one alike.
 func (h *Hypervisor) StopVM(_ context.Context, uuid string, _ bool) error {
 	return h.setState(uuid, agentv1.Vm_STATE_SHUTOFF)
+}
+
+// RebootVM reboots a running VM; it stays running. A VM that is not running
+// cannot be rebooted.
+func (h *Hypervisor) RebootVM(_ context.Context, uuid string) error {
+	return h.transition(uuid, func(s agentv1.Vm_State) (agentv1.Vm_State, bool) {
+		return agentv1.Vm_STATE_RUNNING, s == agentv1.Vm_STATE_RUNNING
+	})
+}
+
+// PauseVM pauses a running VM. Pausing a paused VM is a no-op.
+func (h *Hypervisor) PauseVM(_ context.Context, uuid string) error {
+	return h.transition(uuid, func(s agentv1.Vm_State) (agentv1.Vm_State, bool) {
+		return agentv1.Vm_STATE_PAUSED, s == agentv1.Vm_STATE_RUNNING || s == agentv1.Vm_STATE_PAUSED
+	})
+}
+
+// ResumeVM resumes a paused VM. Resuming a running VM is a no-op.
+func (h *Hypervisor) ResumeVM(_ context.Context, uuid string) error {
+	return h.transition(uuid, func(s agentv1.Vm_State) (agentv1.Vm_State, bool) {
+		return agentv1.Vm_STATE_RUNNING, s == agentv1.Vm_STATE_PAUSED || s == agentv1.Vm_STATE_RUNNING
+	})
+}
+
+// transition moves a VM to the state next returns, or fails with
+// hypervisor.ErrInvalidState when next says the current state does not allow it.
+func (h *Hypervisor) transition(uuid string, next func(agentv1.Vm_State) (agentv1.Vm_State, bool)) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	vm, ok := h.vms[uuid]
+	if !ok {
+		return hypervisor.ErrNotFound
+	}
+	state, allowed := next(vm.State)
+	if !allowed {
+		return hypervisor.ErrInvalidState
+	}
+	vm.State = state
+	vm.ObservedAt = timestamppb.Now()
+	return nil
 }
 
 func (h *Hypervisor) setState(uuid string, state agentv1.Vm_State) error {

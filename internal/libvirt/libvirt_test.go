@@ -3,6 +3,7 @@ package libvirt_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
@@ -17,6 +18,8 @@ type fakeDomain struct {
 	created    *int
 	shutdown   *int
 	destroyed  *int
+
+	rebooted, suspended, resumed *int
 }
 
 func (d fakeDomain) UUID() (string, error) { return d.uuid, nil }
@@ -28,20 +31,31 @@ func (d fakeDomain) XML() (string, error) { return "<domain/>", nil }
 func (d fakeDomain) Create() error        { *d.created++; return nil }
 func (d fakeDomain) Shutdown() error      { *d.shutdown++; return nil }
 func (d fakeDomain) Destroy() error       { *d.destroyed++; return nil }
+func (d fakeDomain) Reboot() error        { *d.rebooted++; return nil }
+func (d fakeDomain) Suspend() error       { *d.suspended++; return nil }
+func (d fakeDomain) Resume() error        { *d.resumed++; return nil }
 func (d fakeDomain) Free() error          { return nil }
 
 type fakeConn struct {
 	dom                      fakeDomain
 	created, shutdown, destr int
+	rebooted, suspended      int
+	resumed                  int
 }
 
-const caps = `<capabilities><host><uuid>host-1</uuid></host></capabilities>`
+const caps = `<capabilities><host><uuid>host-1</uuid></host>
+<guest><os_type>hvm</os_type><arch name="x86_64"><domain type="qemu"/><domain type="kvm"/></arch></guest>
+<guest><os_type>hvm</os_type><arch name="aarch64"><domain type="qemu"/></arch></guest></capabilities>`
 
 func (c *fakeConn) GetHostname() (string, error) { return "kvm1", nil }
 func (c *fakeConn) GetNodeInfo() (*lv.NodeInfo, error) {
 	return &lv.NodeInfo{Model: "M1", Cpus: 8, Memory: 1024}, nil
 }
 func (c *fakeConn) GetCapabilities() (string, error) { return caps, nil }
+func (c *fakeConn) GetLibVersion() (uint32, error)   { return 10010002, nil }
+func (c *fakeConn) GetVersion() (uint32, error)      { return 9001000, nil }
+func (c *fakeConn) GetType() (string, error)         { return "QEMU", nil }
+func (c *fakeConn) GetMaxVcpus(string) (int, error)  { return 512, nil }
 func (c *fakeConn) IsAlive() (bool, error)           { return true, nil }
 func (c *fakeConn) Close() error                     { return nil }
 func (c *fakeConn) ListDomains() ([]libvirt.Domain, error) {
@@ -56,12 +70,20 @@ func (c *fakeConn) LookupDomain(uuid string) (libvirt.Domain, error) {
 func (c *fakeConn) domain() fakeDomain {
 	d := c.dom
 	d.created, d.shutdown, d.destroyed = &c.created, &c.shutdown, &c.destr
+	d.rebooted, d.suspended, d.resumed = &c.rebooted, &c.suspended, &c.resumed
 	return d
 }
 
 func newHV(state lv.DomainState) (*libvirt.Hypervisor, *fakeConn) {
 	c := &fakeConn{dom: fakeDomain{uuid: "vm-1", name: "linux-vm", state: state}}
-	return libvirt.New("qemu:///session", func(string) (libvirt.Conn, error) { return c, nil }), c
+	hv := libvirt.New("qemu:///session", func(string) (libvirt.Conn, error) { return c, nil })
+	hv.SetToolFinder(func(name string) (string, error) {
+		if name == "qemu-img" || name == "swtpm" {
+			return "/usr/bin/" + name, nil
+		}
+		return "", errors.New("not found")
+	})
+	return hv, c
 }
 
 func TestRegistrationReportsHostFromLibvirt(t *testing.T) {
@@ -123,5 +145,80 @@ func TestStartAndStopAreIdempotent(t *testing.T) {
 	_ = hv.StartVM(ctx, "vm-1")
 	if c.created != 1 {
 		t.Fatal("did not start")
+	}
+}
+
+func TestRegistrationReportsCapabilities(t *testing.T) {
+	hv, _ := newHV(lv.DOMAIN_RUNNING)
+	reg, err := hv.Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := reg.GetCapabilities()
+	if c.GetLibvirtVersion() != "10.10.2" || c.GetHypervisorVersion() != "9.1.0" ||
+		c.GetHypervisorType() != "QEMU" || c.GetMaxVcpus() != 512 || !c.GetHardwareVirtualization() {
+		t.Fatalf("capabilities = %v", c)
+	}
+	if got := strings.Join(c.GetGuestArchitectures(), ","); got != "aarch64,x86_64" {
+		t.Fatalf("architectures = %s", got)
+	}
+	if got := strings.Join(c.GetAvailableTools(), ","); got != "qemu-img,swtpm" {
+		t.Fatalf("tools = %s", got)
+	}
+}
+
+func TestTCGOnlyHostHasNoHardwareVirtualization(t *testing.T) {
+	tcg := &fakeConn{dom: fakeDomain{uuid: "vm-1"}}
+	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return tcgConn{tcg}, nil })
+	reg, err := hv.Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reg.GetCapabilities().GetHardwareVirtualization() {
+		t.Fatal("hardware virtualization reported for a qemu-only host")
+	}
+}
+
+type tcgConn struct{ *fakeConn }
+
+func (tcgConn) GetCapabilities() (string, error) {
+	return `<capabilities><host><uuid>h</uuid></host><guest><arch name="x86_64"><domain type="qemu"/></arch></guest></capabilities>`, nil
+}
+
+func TestRebootPauseResume(t *testing.T) {
+	ctx := context.Background()
+
+	hv, c := newHV(lv.DOMAIN_RUNNING)
+	if err := hv.RebootVM(ctx, "vm-1"); err != nil || c.rebooted != 1 {
+		t.Fatalf("reboot err=%v rebooted=%d", err, c.rebooted)
+	}
+	if err := hv.PauseVM(ctx, "vm-1"); err != nil || c.suspended != 1 {
+		t.Fatalf("pause err=%v suspended=%d", err, c.suspended)
+	}
+	if err := hv.ResumeVM(ctx, "vm-1"); err != nil || c.resumed != 0 {
+		t.Fatalf("resuming a running VM must do nothing: err=%v resumed=%d", err, c.resumed)
+	}
+
+	hv, c = newHV(lv.DOMAIN_PAUSED)
+	if err := hv.PauseVM(ctx, "vm-1"); err != nil || c.suspended != 0 {
+		t.Fatalf("pausing a paused VM must do nothing: err=%v suspended=%d", err, c.suspended)
+	}
+	if err := hv.ResumeVM(ctx, "vm-1"); err != nil || c.resumed != 1 {
+		t.Fatalf("resume err=%v resumed=%d", err, c.resumed)
+	}
+	if err := hv.RebootVM(ctx, "vm-1"); !errors.Is(err, hypervisor.ErrInvalidState) {
+		t.Fatalf("reboot of a paused VM: %v", err)
+	}
+
+	hv, _ = newHV(lv.DOMAIN_SHUTOFF)
+	for name, fn := range map[string]func(context.Context, string) error{
+		"reboot": hv.RebootVM, "pause": hv.PauseVM, "resume": hv.ResumeVM,
+	} {
+		if err := fn(ctx, "vm-1"); !errors.Is(err, hypervisor.ErrInvalidState) {
+			t.Errorf("%s of a shut off VM: %v", name, err)
+		}
+		if err := fn(ctx, "missing"); !errors.Is(err, hypervisor.ErrNotFound) {
+			t.Errorf("%s of a missing VM: %v", name, err)
+		}
 	}
 }

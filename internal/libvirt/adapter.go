@@ -52,3 +52,6 @@ func (d *realDomain) Create() error                 { return d.Domain.Create() }
 func (d *realDomain) Shutdown() error               { return d.Domain.Shutdown() }
 func (d *realDomain) Destroy() error                { return d.Domain.Destroy() }
 func (d *realDomain) Free() error                   { return d.Domain.Free() }
+func (d *realDomain) Reboot() error                 { return d.Domain.Reboot(lv.DOMAIN_REBOOT_DEFAULT) }
+func (d *realDomain) Suspend() error                { return d.Domain.Suspend() }
+func (d *realDomain) Resume() error                 { return d.Domain.Resume() }
