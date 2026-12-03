@@ -420,3 +420,55 @@ func TestOpenConsoleIsRefusedWithoutAVNCAddress(t *testing.T) {
 		t.Fatalf("result = %v", res)
 	}
 }
+
+func TestOpenSerialConsoleRelaysThroughTheTunnel(t *testing.T) {
+	srv := &consoleServer{newCmdServer(), make(chan string, 1), make(chan []byte, 8)}
+	lis := bufconn.Listen(1 << 20)
+	gs := grpc.NewServer()
+	agentv1.RegisterAgentServiceServer(gs, srv)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "k", VMs: 1})
+	vms, _ := hv.ListVMs(context.Background())
+	a := agent.New(agentv1.NewAgentServiceClient(conn), agent.Options{
+		AgentID: "a1", HeartbeatInterval: time.Hour, Hypervisor: hv,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = a.Run(ctx) }()
+
+	cmd, _ := events.NewOpenConsole(vms[0].GetUuid(), agentv1.OpenConsoleCommand_KIND_SERIAL, "serial-key", time.Now())
+	srv.cmds <- cmd
+
+	select {
+	case key := <-srv.keys:
+		if key != "serial-key" {
+			t.Fatalf("tunnel opened with key %q", key)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the agent did not open the tunnel")
+	}
+
+	// The pretend guest prints its login prompt: guest -> server.
+	var got strings.Builder
+	deadline := time.After(3 * time.Second)
+	for !strings.Contains(got.String(), "login: ") {
+		select {
+		case f := <-srv.frames:
+			got.Write(f)
+		case <-deadline:
+			t.Fatalf("no prompt, got %q", got.String())
+		}
+	}
+	if !strings.Contains(got.String(), "fake serial console") {
+		t.Fatalf("banner = %q", got.String())
+	}
+}

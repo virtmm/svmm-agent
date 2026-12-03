@@ -7,14 +7,18 @@ package fake
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
+	"libvirt.org/go/libvirtxml"
 )
 
 // Config describes the fake machine.
@@ -36,6 +40,7 @@ type Hypervisor struct {
 	vms map[string]*agentv1.Vm
 	// order keeps ListVMs stable.
 	order []string
+	seq   int
 }
 
 var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
@@ -213,4 +218,121 @@ func (h *Hypervisor) setState(uuid string, state agentv1.Vm_State) error {
 	vm.State = state
 	vm.ObservedAt = timestamppb.Now()
 	return nil
+}
+
+// SerialConsole returns a tiny pretend login prompt that echoes what is typed, so
+// the serial console can be tried in the browser without libvirt.
+func (h *Hypervisor) SerialConsole(_ context.Context, uuid string) (io.ReadWriteCloser, error) {
+	h.mu.Lock()
+	vm, ok := h.vms[uuid]
+	if !ok {
+		h.mu.Unlock()
+		return nil, hypervisor.ErrNotFound
+	}
+	running := vm.State == agentv1.Vm_STATE_RUNNING
+	name := vm.Name
+	h.mu.Unlock()
+	if !running {
+		return nil, hypervisor.ErrInvalidState
+	}
+
+	client, guest := net.Pipe()
+	go func() {
+		defer func() { _ = guest.Close() }()
+		_, _ = fmt.Fprintf(guest, "\x1b[1mfake serial console of %s\x1b[0m\r\n%s login: ", name, name)
+		buf := make([]byte, 256)
+		for {
+			n, err := guest.Read(buf)
+			if err != nil {
+				return
+			}
+			out := make([]byte, 0, n*2)
+			for _, b := range buf[:n] {
+				switch b {
+				case '\r':
+					out = append(out, "\r\n"...)
+					out = append(out, name+" login: "...)
+				case 0x7f:
+					out = append(out, "\b \b"...)
+				default:
+					out = append(out, b)
+				}
+			}
+			if _, err := guest.Write(out); err != nil {
+				return
+			}
+		}
+	}()
+	return client, nil
+}
+
+// DefineVM defines a VM from XML. The XML is stored as given; only its name,
+// UUID, memory and vCPUs are read, to fill in the VM record.
+func (h *Hypervisor) DefineVM(_ context.Context, domXML string, start bool) (hypervisor.VMRef, error) {
+	var d libvirtxml.Domain
+	if err := d.Unmarshal(domXML); err != nil {
+		return hypervisor.VMRef{}, fmt.Errorf("%w: %v", domainxml.ErrInvalidSpec, err)
+	}
+	if d.Name == "" {
+		return hypervisor.VMRef{}, fmt.Errorf("%w: the domain has no name", domainxml.ErrInvalidSpec)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, vm := range h.vms {
+		if vm.GetName() == d.Name {
+			return hypervisor.VMRef{}, fmt.Errorf("a VM named %q already exists", d.Name)
+		}
+	}
+	uuid := d.UUID
+	if uuid == "" {
+		h.seq++
+		uuid = fmt.Sprintf("%s-%s-new-%d", h.cfg.HostUUID, h.cfg.AgentID, h.seq)
+	}
+	if _, dup := h.vms[uuid]; dup {
+		return hypervisor.VMRef{}, fmt.Errorf("a VM with uuid %s already exists", uuid)
+	}
+	vm := &agentv1.Vm{Uuid: uuid, Name: d.Name, State: agentv1.Vm_STATE_SHUTOFF, Xml: domXML, ObservedAt: timestamppb.Now()}
+	if d.VCPU != nil {
+		vm.Vcpus = uint32(d.VCPU.Value)
+	}
+	if d.Memory != nil {
+		vm.MemoryBytes = memoryBytes(d.Memory.Value, d.Memory.Unit)
+	}
+	if start {
+		vm.State = agentv1.Vm_STATE_RUNNING
+	}
+	h.vms[uuid] = vm
+	h.order = append(h.order, uuid)
+	return hypervisor.VMRef{UUID: uuid, Name: d.Name}, nil
+}
+
+// CreateVM builds the XML like the libvirt hypervisor does, for a KVM x86_64 host.
+func (h *Hypervisor) CreateVM(ctx context.Context, spec *agentv1.VmSpec, start bool) (hypervisor.VMRef, error) {
+	path := ""
+	switch {
+	case domainxml.NewDisk(spec):
+		path = "/fake/" + domainxml.Pool(spec) + "/" + domainxml.VolumeName(spec)
+	case domainxml.HasDisk(spec):
+		path = spec.GetDisk().GetPath()
+	}
+	domXML, err := domainxml.Build(spec, domainxml.Host{Arch: "x86_64", KVM: true}, path)
+	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	return h.DefineVM(ctx, domXML, start)
+}
+
+// memoryBytes converts a libvirt memory value (default unit KiB) to bytes.
+func memoryBytes(v uint, unit string) uint64 {
+	switch unit {
+	case "b", "bytes":
+		return uint64(v)
+	case "KB":
+		return uint64(v) * 1000
+	case "MiB", "M":
+		return uint64(v) << 20
+	case "GiB", "G":
+		return uint64(v) << 30
+	}
+	return uint64(v) << 10
 }

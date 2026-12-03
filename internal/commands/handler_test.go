@@ -3,10 +3,14 @@ package commands_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
 	"testing"
 	"time"
 
 	"github.com/virtmm/svmm-agent/internal/commands"
+	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
 	"github.com/virtmm/svmm-proto/events"
 	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
@@ -23,6 +27,7 @@ type mock struct {
 	calls    []string
 	regCalls int
 	block    bool
+	ref      hypervisor.VMRef
 }
 
 func (m *mock) Registration(ctx context.Context) (*agentv1.Registration, error) {
@@ -60,6 +65,15 @@ func (m *mock) ResumeVM(_ context.Context, uuid string) error {
 	return m.err
 }
 
+func (m *mock) SerialConsole(_ context.Context, uuid string) (io.ReadWriteCloser, error) {
+	m.calls = append(m.calls, "serial:"+uuid)
+	if m.err != nil {
+		return nil, m.err
+	}
+	c, _ := net.Pipe()
+	return c, nil
+}
+
 func (m *mock) VNCEndpoint(_ context.Context, uuid string) (hypervisor.Endpoint, error) {
 	m.calls = append(m.calls, "vnc:"+uuid)
 	return hypervisor.Endpoint{Network: "tcp", Address: "127.0.0.1:5900"}, m.err
@@ -73,7 +87,7 @@ func TestOpenConsole(t *testing.T) {
 	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.Console == nil {
 		t.Fatalf("outcome = %+v", out)
 	}
-	if out.Console.SessionKey != "key-1" || out.Console.Endpoint.Address != "127.0.0.1:5900" {
+	if out.Console.SessionKey != "key-1" || out.Console.Label != "vnc tcp 127.0.0.1:5900" || out.Console.Open == nil {
 		t.Fatalf("console = %+v", out.Console)
 	}
 	if out.ChangedVM != "" {
@@ -276,5 +290,115 @@ func TestIsCommand(t *testing.T) {
 		if commands.IsCommand(&cloudeventsv1.CloudEvent{Type: typ}) {
 			t.Errorf("%q should not be a command", typ)
 		}
+	}
+}
+
+func TestOpenSerialConsole(t *testing.T) {
+	m := &mock{}
+	ev, _ := events.NewOpenConsole("vm-1", agentv1.OpenConsoleCommand_KIND_SERIAL, "key-2", time.Now())
+	out := commands.New(m, 0).Handle(context.Background(), ev)
+
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.Console == nil {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if out.Console.Label != "serial" || out.Console.SessionKey != "key-2" {
+		t.Fatalf("console = %+v", out.Console)
+	}
+	// The stream was opened when the command was accepted, and Open hands it over.
+	if len(m.calls) != 1 || m.calls[0] != "serial:vm-1" {
+		t.Fatalf("calls = %v", m.calls)
+	}
+	rw, err := out.Console.Open(context.Background())
+	if err != nil || rw == nil {
+		t.Fatalf("Open = %v, %v", rw, err)
+	}
+	_ = rw.Close()
+}
+
+func TestOpenSerialConsoleFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		code agentv1.CommandResult_ErrorCode
+	}{
+		"not running": {hypervisor.ErrInvalidState, agentv1.CommandResult_ERROR_CODE_INVALID_STATE},
+		"no serial":   {hypervisor.ErrNoConsole, agentv1.CommandResult_ERROR_CODE_UNSUPPORTED},
+		"missing vm":  {hypervisor.ErrNotFound, agentv1.CommandResult_ERROR_CODE_NOT_FOUND},
+	} {
+		ev, _ := events.NewOpenConsole("vm-1", agentv1.OpenConsoleCommand_KIND_SERIAL, "k", time.Now())
+		out := commands.New(&mock{err: tc.err}, 0).Handle(context.Background(), ev)
+		if out.Result.GetErrorCode() != tc.code || out.Console != nil {
+			t.Errorf("%s: %+v", name, out)
+		}
+	}
+}
+
+func (m *mock) DefineVM(_ context.Context, xml string, start bool) (hypervisor.VMRef, error) {
+	m.calls = append(m.calls, "define:"+xml)
+	if m.ref.UUID == "" && m.err == nil {
+		m.ref = hypervisor.VMRef{UUID: "new-1", Name: "fresh"}
+	}
+	return m.ref, m.err
+}
+
+func (m *mock) CreateVM(_ context.Context, spec *agentv1.VmSpec, start bool) (hypervisor.VMRef, error) {
+	m.calls = append(m.calls, "create:"+spec.GetName())
+	if m.ref.UUID == "" && m.err == nil {
+		m.ref = hypervisor.VMRef{UUID: "new-2", Name: spec.GetName()}
+	}
+	return m.ref, m.err
+}
+
+func TestDefineAndCreateVM(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+
+	def, _ := events.NewDefineVM("<domain/>", true, now)
+	if !commands.IsCommand(def) {
+		t.Fatal("define_vm is not a command")
+	}
+	out := h.Handle(context.Background(), def)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.ChangedVM != "new-1" ||
+		out.Result.GetData()["vm_uuid"] != "new-1" || out.Result.GetData()["name"] != "fresh" {
+		t.Fatalf("define = %+v", out)
+	}
+
+	m.ref = hypervisor.VMRef{}
+	cr, _ := events.NewCreateVM(&agentv1.VmSpec{Name: "web"}, false, now)
+	out = h.Handle(context.Background(), cr)
+	if out.ChangedVM != "new-2" || out.Result.GetData()["name"] != "web" {
+		t.Fatalf("create = %+v", out)
+	}
+	if len(m.calls) != 2 || m.calls[0] != "define:<domain/>" || m.calls[1] != "create:web" {
+		t.Fatalf("calls = %v", m.calls)
+	}
+}
+
+func TestDefineAndCreateFailures(t *testing.T) {
+	now := time.Now()
+	empty, _ := events.NewDefineVM("", false, now)
+	out := commands.New(&mock{}, 0).Handle(context.Background(), empty)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS {
+		t.Fatalf("empty xml: %+v", out)
+	}
+	nospec, _ := events.NewCreateVM(nil, false, now)
+	out = commands.New(&mock{}, 0).Handle(context.Background(), nospec)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS {
+		t.Fatalf("no spec: %+v", out)
+	}
+
+	// An invalid spec is the caller's mistake.
+	cr, _ := events.NewCreateVM(&agentv1.VmSpec{Name: "x"}, false, now)
+	out = commands.New(&mock{err: fmt.Errorf("%w: bad", domainxml.ErrInvalidSpec)}, 0).Handle(context.Background(), cr)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.ChangedVM != "" || out.Result.GetData() != nil {
+		t.Fatalf("invalid spec: %+v", out)
+	}
+
+	// Defined but not started: an error that still names the VM.
+	def, _ := events.NewDefineVM("<domain/>", true, now)
+	m := &mock{err: errors.New("could not start"), ref: hypervisor.VMRef{UUID: "u", Name: "n"}}
+	out = commands.New(m, 0).Handle(context.Background(), def)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_ERROR || out.ChangedVM != "u" || out.Result.GetData()["vm_uuid"] != "u" {
+		t.Fatalf("partial: %+v", out)
 	}
 }

@@ -28,3 +28,13 @@ func TestUnsupportedRefusesEverything(t *testing.T) {
 		t.Errorf("StopVM = %v", err)
 	}
 }
+
+func TestUnsupportedCannotCreate(t *testing.T) {
+	var hv hypervisor.Hypervisor = hypervisor.Unsupported{}
+	if _, err := hv.DefineVM(context.Background(), "<domain/>", false); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("DefineVM = %v", err)
+	}
+	if _, err := hv.CreateVM(context.Background(), nil, false); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Errorf("CreateVM = %v", err)
+	}
+}

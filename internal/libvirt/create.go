@@ -1,0 +1,178 @@
+package libvirt
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/virtmm/svmm-agent/internal/domainxml"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
+)
+
+// maxDefineXML bounds the XML accepted by DefineVM.
+const maxDefineXML = 1 << 20
+
+// DefineVM defines a VM from raw XML. The XML is not parsed into a model and
+// written back: libvirt gets exactly what the operator wrote. We only check that
+// it is well formed and a <domain>, to fail early with a clear message.
+func (h *Hypervisor) DefineVM(_ context.Context, domXML string, start bool) (hypervisor.VMRef, error) {
+	if err := checkDomainXML(domXML); err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	c, err := h.connection()
+	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	return defineAndStart(c, domXML, start)
+}
+
+// CreateVM builds the XML from spec, makes the disk volume and defines the VM.
+func (h *Hypervisor) CreateVM(_ context.Context, spec *agentv1.VmSpec, start bool) (hypervisor.VMRef, error) {
+	if err := domainxml.Validate(spec); err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	c, err := h.connection()
+	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	caps, err := c.GetCapabilities()
+	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	host := hostFor(caps)
+
+	// Refuse a name that is taken before creating anything.
+	if d, err := c.LookupDomainByName(spec.GetName()); err == nil {
+		_ = d.Free()
+		return hypervisor.VMRef{}, fmt.Errorf("%w: a VM named %q already exists", domainxml.ErrInvalidSpec, spec.GetName())
+	}
+
+	diskPath, created, pool := "", false, domainxml.Pool(spec)
+	switch {
+	case domainxml.NewDisk(spec):
+		diskPath, err = c.CreateVolume(pool, domainxml.VolumeName(spec), domainxml.VolumeFormat(spec), domainxml.VolumeSize(spec))
+		if err != nil {
+			return hypervisor.VMRef{}, fmt.Errorf("create disk in pool %q: %w", pool, err)
+		}
+		created = true
+	case domainxml.HasDisk(spec):
+		diskPath = spec.GetDisk().GetPath()
+	}
+
+	domXML, err := domainxml.Build(spec, host, diskPath)
+	if err == nil {
+		var ref hypervisor.VMRef
+		ref, err = defineAndStart(c, domXML, start)
+		if ref.UUID != "" {
+			return ref, err
+		}
+	}
+	// Nothing was defined: do not leave an orphan volume behind.
+	if created {
+		_ = c.DeleteVolume(pool, domainxml.VolumeName(spec))
+	}
+	return hypervisor.VMRef{}, err
+}
+
+// defineAndStart defines the domain, then starts it on request.
+func defineAndStart(c Conn, domXML string, start bool) (hypervisor.VMRef, error) {
+	d, err := c.DefineDomain(domXML)
+	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	defer func() { _ = d.Free() }()
+	uuid, err := d.UUID()
+	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	name, _ := d.Name()
+	ref := hypervisor.VMRef{UUID: uuid, Name: name}
+	if start {
+		if err := d.Create(); err != nil {
+			return ref, fmt.Errorf("defined, but could not start: %w", err)
+		}
+	}
+	return ref, nil
+}
+
+// checkDomainXML verifies that s is well formed XML whose root is <domain>.
+func checkDomainXML(s string) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("%w: the XML is empty", domainxml.ErrInvalidSpec)
+	}
+	if len(s) > maxDefineXML {
+		return fmt.Errorf("%w: the XML is larger than %d bytes", domainxml.ErrInvalidSpec, maxDefineXML)
+	}
+	dec := xml.NewDecoder(strings.NewReader(s))
+	root := ""
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) && root != "" {
+				break
+			}
+			return fmt.Errorf("%w: %v", domainxml.ErrInvalidSpec, err)
+		}
+		if se, ok := tok.(xml.StartElement); ok && root == "" {
+			root = se.Name.Local
+			if root != "domain" {
+				return fmt.Errorf("%w: the root element is <%s>, not <domain>", domainxml.ErrInvalidSpec, root)
+			}
+		}
+	}
+	return nil
+}
+
+// hostFor picks the architecture and acceleration to build for: the host's own
+// architecture when it offers guests of it (an aarch64 Raspberry Pi builds aarch64
+// guests, with KVM when available), else x86_64, else its first guest architecture.
+func hostFor(caps string) domainxml.Host {
+	var doc struct {
+		Host struct {
+			CPU struct {
+				Arch string `xml:"arch"`
+			} `xml:"cpu"`
+		} `xml:"host"`
+		Guests []struct {
+			Arch struct {
+				Name    string `xml:"name,attr"`
+				Domains []struct {
+					Type string `xml:"type,attr"`
+				} `xml:"domain"`
+			} `xml:"arch"`
+		} `xml:"guest"`
+	}
+	if err := xml.Unmarshal([]byte(caps), &doc); err != nil {
+		return domainxml.Host{}
+	}
+	offered := map[string]bool{}
+	first := ""
+	for _, g := range doc.Guests {
+		offered[g.Arch.Name] = true
+		if first == "" {
+			first = g.Arch.Name
+		}
+	}
+	host := domainxml.Host{Arch: first}
+	switch native := doc.Host.CPU.Arch; {
+	case offered[native]:
+		host.Arch = native
+	case offered["x86_64"]:
+		host.Arch = "x86_64"
+	}
+	for _, g := range doc.Guests {
+		if g.Arch.Name != host.Arch {
+			continue
+		}
+		for _, d := range g.Arch.Domains {
+			if d.Type == "kvm" {
+				host.KVM = true
+			}
+		}
+	}
+	return host
+}

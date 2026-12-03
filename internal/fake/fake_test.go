@@ -3,8 +3,10 @@ package fake_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/fake"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
@@ -131,5 +133,110 @@ func TestRegistrationReportsCapabilities(t *testing.T) {
 	reg, _ := newHV(0).Registration(context.Background())
 	if reg.GetCapabilities().GetLibvirtVersion() == "" || !reg.GetCapabilities().GetHardwareVirtualization() {
 		t.Fatalf("capabilities = %v", reg.GetCapabilities())
+	}
+}
+
+func TestSerialConsolePromptsAndEchoes(t *testing.T) {
+	ctx := context.Background()
+	h := newHV(3)
+	vms, _ := h.ListVMs(ctx)
+
+	rw, err := h.SerialConsole(ctx, vms[0].GetUuid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rw.Close() }()
+
+	read := func(want string) {
+		t.Helper()
+		var got []byte
+		buf := make([]byte, 128)
+		for !strings.Contains(string(got), want) {
+			n, err := rw.Read(buf)
+			if err != nil {
+				t.Fatalf("read: %v (got %q)", err, got)
+			}
+			got = append(got, buf[:n]...)
+		}
+	}
+	read("login: ")
+	if _, err := rw.Write([]byte("root\r")); err != nil {
+		t.Fatal(err)
+	}
+	read("root\r\n")
+
+	if _, err := h.SerialConsole(ctx, vms[2].GetUuid()); !errors.Is(err, hypervisor.ErrInvalidState) {
+		t.Fatalf("shut off VM: %v", err)
+	}
+	if _, err := h.SerialConsole(ctx, "nope"); !errors.Is(err, hypervisor.ErrNotFound) {
+		t.Fatalf("missing VM: %v", err)
+	}
+}
+
+func TestVNCEndpointOfFake(t *testing.T) {
+	ctx := context.Background()
+	h := fake.New(fake.Config{HostUUID: "h", Hostname: "k", VMs: 3, VNCAddr: "127.0.0.1:5900"})
+	vms, _ := h.ListVMs(ctx)
+
+	ep, err := h.VNCEndpoint(ctx, vms[0].GetUuid())
+	if err != nil || ep.Address != "127.0.0.1:5900" || ep.Network != "tcp" {
+		t.Fatalf("running VM: %+v, %v", ep, err)
+	}
+	if _, err := h.VNCEndpoint(ctx, vms[2].GetUuid()); !errors.Is(err, hypervisor.ErrInvalidState) {
+		t.Fatalf("shut off VM: %v", err)
+	}
+	if _, err := h.VNCEndpoint(ctx, "nope"); !errors.Is(err, hypervisor.ErrNotFound) {
+		t.Fatalf("missing VM: %v", err)
+	}
+	// No address configured: no console.
+	if _, err := newHV(1).VNCEndpoint(ctx, vms[0].GetUuid()); err == nil {
+		t.Fatal("a fake agent without -vnc-addr offered a VNC console")
+	}
+}
+
+func TestFakeDefineAndCreateVM(t *testing.T) {
+	ctx := context.Background()
+	h := fake.New(fake.Config{AgentID: "a", HostUUID: "h", Hostname: "n", VMs: 1})
+
+	ref, err := h.DefineVM(ctx, `<domain><name>raw</name><memory unit="MiB">512</memory><vcpu>3</vcpu></domain>`, true)
+	if err != nil || ref.Name != "raw" || ref.UUID == "" {
+		t.Fatalf("ref=%+v err=%v", ref, err)
+	}
+	vm, err := h.GetVM(ctx, ref.UUID)
+	if err != nil || vm.GetVcpus() != 3 || vm.GetMemoryBytes() != 512<<20 || vm.GetState() != agentv1.Vm_STATE_RUNNING {
+		t.Fatalf("vm=%v err=%v", vm, err)
+	}
+	if _, err := h.DefineVM(ctx, `<domain><name>raw</name></domain>`, false); err == nil {
+		t.Fatal("duplicate name accepted")
+	}
+	if _, err := h.DefineVM(ctx, `<domain><name>x</name><uuid>`+ref.UUID+`</uuid></domain>`, false); err == nil {
+		t.Fatal("duplicate uuid accepted")
+	}
+	if _, err := h.DefineVM(ctx, `<domain>`, false); !errors.Is(err, domainxml.ErrInvalidSpec) {
+		t.Fatalf("broken xml: %v", err)
+	}
+	if _, err := h.DefineVM(ctx, `<domain/>`, false); !errors.Is(err, domainxml.ErrInvalidSpec) {
+		t.Fatalf("no name: %v", err)
+	}
+
+	spec := &agentv1.VmSpec{
+		Name: "built", MemoryBytes: 1 << 30, Vcpus: 2,
+		Disk: &agentv1.VmSpec_Disk{Kind: agentv1.VmSpec_Disk_KIND_NEW_QCOW2, SizeBytes: 1 << 30},
+	}
+	ref, err = h.CreateVM(ctx, spec, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm, _ = h.GetVM(ctx, ref.UUID)
+	if vm.GetState() != agentv1.Vm_STATE_SHUTOFF || vm.GetMemoryBytes() != 1<<30 || !strings.Contains(vm.GetXml(), "/fake/default/built.qcow2") {
+		t.Fatalf("vm = %v", vm)
+	}
+	spec.Name = "x y"
+	if _, err := h.CreateVM(ctx, spec, false); !errors.Is(err, domainxml.ErrInvalidSpec) {
+		t.Fatalf("invalid: %v", err)
+	}
+	spec.Name, spec.Disk = "existing", &agentv1.VmSpec_Disk{Kind: agentv1.VmSpec_Disk_KIND_EXISTING, Path: "/a.img"}
+	if _, err := h.CreateVM(ctx, spec, false); err != nil {
+		t.Fatal(err)
 	}
 }

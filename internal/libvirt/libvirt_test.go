@@ -3,6 +3,8 @@ package libvirt_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"strings"
 	"testing"
 
@@ -14,12 +16,14 @@ import (
 
 type fakeDomain struct {
 	uuid, name string
+	xml        string
 	state      lv.DomainState
 	created    *int
 	shutdown   *int
 	destroyed  *int
 
 	rebooted, suspended, resumed *int
+	createErr                    error
 }
 
 func (d fakeDomain) UUID() (string, error) { return d.uuid, nil }
@@ -27,20 +31,33 @@ func (d fakeDomain) Name() (string, error) { return d.name, nil }
 func (d fakeDomain) Info() (*lv.DomainInfo, error) {
 	return &lv.DomainInfo{State: d.state, NrVirtCpu: 2, MaxMem: 1024}, nil
 }
-func (d fakeDomain) XML() (string, error) { return "<domain/>", nil }
-func (d fakeDomain) Create() error        { *d.created++; return nil }
-func (d fakeDomain) Shutdown() error      { *d.shutdown++; return nil }
-func (d fakeDomain) Destroy() error       { *d.destroyed++; return nil }
-func (d fakeDomain) Reboot() error        { *d.rebooted++; return nil }
-func (d fakeDomain) Suspend() error       { *d.suspended++; return nil }
-func (d fakeDomain) Resume() error        { *d.resumed++; return nil }
-func (d fakeDomain) Free() error          { return nil }
+func (d fakeDomain) XML() (string, error) {
+	if d.xml != "" {
+		return d.xml, nil
+	}
+	return "<domain/>", nil
+}
+func (d fakeDomain) OpenConsole() (io.ReadWriteCloser, error) {
+	c, _ := net.Pipe()
+	return c, nil
+}
+func (d fakeDomain) Create() error   { *d.created++; return d.createErr }
+func (d fakeDomain) Shutdown() error { *d.shutdown++; return nil }
+func (d fakeDomain) Destroy() error  { *d.destroyed++; return nil }
+func (d fakeDomain) Reboot() error   { *d.rebooted++; return nil }
+func (d fakeDomain) Suspend() error  { *d.suspended++; return nil }
+func (d fakeDomain) Resume() error   { *d.resumed++; return nil }
+func (d fakeDomain) Free() error     { return nil }
 
 type fakeConn struct {
 	dom                      fakeDomain
 	created, shutdown, destr int
 	rebooted, suspended      int
 	resumed                  int
+
+	defined, volumes, deleted []string
+	defineErr, volumeErr      error
+	createErr                 error
 }
 
 const caps = `<capabilities><host><uuid>host-1</uuid></host>

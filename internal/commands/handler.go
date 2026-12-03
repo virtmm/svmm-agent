@@ -4,6 +4,9 @@ package commands
 import (
 	"context"
 	"errors"
+	"github.com/virtmm/svmm-agent/internal/domainxml"
+	"io"
+	"net"
 	"time"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
@@ -33,8 +36,11 @@ type Outcome struct {
 type Console struct {
 	// SessionKey is the secret the server expects as the tunnel's first frame.
 	SessionKey string
-	// Endpoint is the local VNC server to relay to.
-	Endpoint hypervisor.Endpoint
+	// Label says what is relayed, for the log (never the key).
+	Label string
+	// Open connects to the VM's console. For VNC it dials the local endpoint; for
+	// serial it hands over the libvirt stream opened when the command was accepted.
+	Open func(context.Context) (io.ReadWriteCloser, error)
 }
 
 // Handler runs commands against a hypervisor.
@@ -56,7 +62,8 @@ func New(hv hypervisor.Hypervisor, timeout time.Duration) *Handler {
 func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	switch ev.GetType() {
 	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
-		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole:
+		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole,
+		events.TypeDefineVM, events.TypeCreateVM:
 		return true
 	}
 	return false
@@ -84,6 +91,10 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.ChangedVM = vmAction(ctx, ev, "resume_vm", events.ParseResumeVM, h.hv.ResumeVM)
 	case events.TypeOpenConsole:
 		out.Result, out.Console = h.openConsole(ctx, ev)
+	case events.TypeDefineVM:
+		out.Result, out.ChangedVM = h.defineVM(ctx, ev)
+	case events.TypeCreateVM:
+		out.Result, out.ChangedVM = h.createVM(ctx, ev)
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:
@@ -151,14 +162,30 @@ func (h *Handler) openConsole(ctx context.Context, ev *cloudeventsv1.CloudEvent)
 	if err != nil || cmd.GetVmUuid() == "" || cmd.GetSessionKey() == "" {
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "open_console needs a vm_uuid and a session_key"), nil
 	}
-	if cmd.GetKind() != agentv1.OpenConsoleCommand_KIND_VNC {
-		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, "only VNC consoles are supported"), nil
+	switch cmd.GetKind() {
+	case agentv1.OpenConsoleCommand_KIND_VNC:
+		ep, err := h.hv.VNCEndpoint(ctx, cmd.GetVmUuid())
+		if err != nil {
+			return fromError(err), nil
+		}
+		return success(), &Console{
+			SessionKey: cmd.GetSessionKey(),
+			Label:      "vnc " + ep.Network + " " + ep.Address,
+			Open:       dialEndpoint(ep),
+		}
+	case agentv1.OpenConsoleCommand_KIND_SERIAL:
+		// Opened now so that "ok" means the console really is there and free.
+		stream, err := h.hv.SerialConsole(ctx, cmd.GetVmUuid())
+		if err != nil {
+			return fromError(err), nil
+		}
+		return success(), &Console{
+			SessionKey: cmd.GetSessionKey(),
+			Label:      "serial",
+			Open:       func(context.Context) (io.ReadWriteCloser, error) { return stream, nil },
+		}
 	}
-	ep, err := h.hv.VNCEndpoint(ctx, cmd.GetVmUuid())
-	if err != nil {
-		return fromError(err), nil
-	}
-	return success(), &Console{SessionKey: cmd.GetSessionKey(), Endpoint: ep}
+	return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, "unknown console kind"), nil
 }
 
 func (h *Handler) fullRefresh(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
@@ -182,6 +209,8 @@ func failure(code agentv1.CommandResult_ErrorCode, msg string) *agentv1.CommandR
 
 func fromError(err error) *agentv1.CommandResult {
 	switch {
+	case errors.Is(err, domainxml.ErrInvalidSpec):
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, err.Error())
 	case errors.Is(err, hypervisor.ErrNotFound):
 		return failure(agentv1.CommandResult_ERROR_CODE_NOT_FOUND, err.Error())
 	case errors.Is(err, hypervisor.ErrNoConsole):
@@ -195,4 +224,48 @@ func fromError(err error) *agentv1.CommandResult {
 	default:
 		return failure(agentv1.CommandResult_ERROR_CODE_HYPERVISOR_ERROR, err.Error())
 	}
+}
+
+// consoleDialTimeout bounds reaching a VM's local VNC server.
+const consoleDialTimeout = 5 * time.Second
+
+// dialEndpoint connects to a VM's VNC endpoint. The endpoint comes from the VM's
+// own XML (see hypervisor.VNCEndpoint), never from the server.
+func dialEndpoint(ep hypervisor.Endpoint) func(context.Context) (io.ReadWriteCloser, error) {
+	return func(ctx context.Context) (io.ReadWriteCloser, error) {
+		d := net.Dialer{Timeout: consoleDialTimeout}
+		return d.DialContext(ctx, ep.Network, ep.Address)
+	}
+}
+
+// defineVM defines a VM from raw XML.
+func (h *Handler) defineVM(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseDefineVM(ev)
+	if err != nil || cmd.GetXml() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "define_vm needs the domain xml"), ""
+	}
+	return created(h.hv.DefineVM(ctx, cmd.GetXml(), cmd.GetStart()))
+}
+
+// createVM builds a VM from the options and defines it.
+func (h *Handler) createVM(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseCreateVM(ev)
+	if err != nil || cmd.GetSpec() == nil {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "create_vm needs a spec"), ""
+	}
+	return created(h.hv.CreateVM(ctx, cmd.GetSpec(), cmd.GetStart()))
+}
+
+// created builds the result of defining a VM. The new VM's identity is in the
+// result data even when starting it failed, so the server can show the VM that
+// now exists.
+func created(ref hypervisor.VMRef, err error) (*agentv1.CommandResult, string) {
+	res := success()
+	if err != nil {
+		res = fromError(err)
+	}
+	if ref.UUID != "" {
+		res.Data = map[string]string{"vm_uuid": ref.UUID, "name": ref.Name}
+	}
+	return res, ref.UUID
 }

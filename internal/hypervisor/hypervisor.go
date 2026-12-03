@@ -6,6 +6,7 @@ package hypervisor
 import (
 	"context"
 	"errors"
+	"io"
 
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
@@ -60,6 +61,26 @@ type Hypervisor interface {
 	// network is refused with ErrNoConsole, as are session connections. A VM that
 	// is not running gives ErrInvalidState.
 	VNCEndpoint(ctx context.Context, uuid string) (Endpoint, error)
+	// SerialConsole opens the running VM's serial console (its first pty console)
+	// as a byte stream. Closing it releases the console. A VM without one gives
+	// ErrNoConsole, a VM that is not running ErrInvalidState.
+	SerialConsole(ctx context.Context, uuid string) (io.ReadWriteCloser, error)
+	// DefineVM defines a persistent VM from raw domain XML, which is passed to
+	// libvirt untouched, and starts it when start is set. When the VM was defined
+	// but could not be started the VMRef is still returned, with the error.
+	DefineVM(ctx context.Context, xml string, start bool) (VMRef, error)
+	// CreateVM builds a VM from spec (see package domainxml), creating its disk
+	// volume when asked, then defines and optionally starts it. Invalid specs fail
+	// with an error wrapping domainxml.ErrInvalidSpec. After a partial failure the
+	// VMRef is returned with the error; a volume made for a VM that was not
+	// defined is removed again.
+	CreateVM(ctx context.Context, spec *agentv1.VmSpec, start bool) (VMRef, error)
+}
+
+// VMRef names a VM that was just defined.
+type VMRef struct {
+	UUID string
+	Name string
 }
 
 // Unsupported is the hypervisor of an agent with no libvirt access yet: every
@@ -80,4 +101,13 @@ func (Unsupported) PauseVM(context.Context, string) error              { return 
 func (Unsupported) ResumeVM(context.Context, string) error             { return ErrUnsupported }
 func (Unsupported) VNCEndpoint(context.Context, string) (Endpoint, error) {
 	return Endpoint{}, ErrUnsupported
+}
+func (Unsupported) DefineVM(context.Context, string, bool) (VMRef, error) {
+	return VMRef{}, ErrUnsupported
+}
+func (Unsupported) CreateVM(context.Context, *agentv1.VmSpec, bool) (VMRef, error) {
+	return VMRef{}, ErrUnsupported
+}
+func (Unsupported) SerialConsole(context.Context, string) (io.ReadWriteCloser, error) {
+	return nil, ErrUnsupported
 }

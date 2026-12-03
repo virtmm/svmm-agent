@@ -87,3 +87,50 @@ func TestHypervisorVNCEndpoint(t *testing.T) {
 		t.Fatalf("shut off VM: %v", err)
 	}
 }
+
+func TestHasSerialConsole(t *testing.T) {
+	for name, tc := range map[string]struct {
+		devices string
+		want    bool
+	}{
+		"console pty":   {`<console type="pty"><target type="serial" port="0"/></console>`, true},
+		"serial pty":    {`<serial type="pty"/>`, true},
+		"tcp console":   {`<console type="tcp"/>`, false},
+		"unix serial":   {`<serial type="unix"/>`, false},
+		"none":          {``, false},
+		"graphics only": {`<graphics type="vnc"/>`, false},
+	} {
+		if got := libvirt.HasSerialConsole(domainXML(tc.devices)); got != tc.want {
+			t.Errorf("%s: got %v, want %v", name, got, tc.want)
+		}
+	}
+	if libvirt.HasSerialConsole("not xml") {
+		t.Error("garbage XML has no console")
+	}
+}
+
+func TestHypervisorSerialConsole(t *testing.T) {
+	ctx := context.Background()
+	withPty := func(state lv.DomainState, xml string) *libvirt.Hypervisor {
+		c := &fakeConn{dom: fakeDomain{uuid: "vm-1", name: "x", state: state, xml: xml}}
+		return libvirt.New("qemu:///session", func(string) (libvirt.Conn, error) { return c, nil })
+	}
+	pty := domainXML(`<console type="pty"/>`)
+
+	// Serial works on a session connection too: it does not use a local socket.
+	rw, err := withPty(lv.DOMAIN_RUNNING, pty).SerialConsole(ctx, "vm-1")
+	if err != nil || rw == nil {
+		t.Fatalf("running VM with a pty: %v, %v", rw, err)
+	}
+	_ = rw.Close()
+
+	if _, err := withPty(lv.DOMAIN_RUNNING, domainXML("")).SerialConsole(ctx, "vm-1"); !errors.Is(err, hypervisor.ErrNoConsole) {
+		t.Fatalf("no pty: %v", err)
+	}
+	if _, err := withPty(lv.DOMAIN_SHUTOFF, pty).SerialConsole(ctx, "vm-1"); !errors.Is(err, hypervisor.ErrInvalidState) {
+		t.Fatalf("shut off: %v", err)
+	}
+	if _, err := withPty(lv.DOMAIN_RUNNING, pty).SerialConsole(ctx, "missing"); !errors.Is(err, hypervisor.ErrNotFound) {
+		t.Fatalf("missing: %v", err)
+	}
+}

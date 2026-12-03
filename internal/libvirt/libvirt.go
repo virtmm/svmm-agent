@@ -10,6 +10,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os/exec"
@@ -37,6 +38,13 @@ type Conn interface {
 	GetMaxVcpus(typeAttr string) (int, error)
 	ListDomains() ([]Domain, error)
 	LookupDomain(uuid string) (Domain, error)
+	LookupDomainByName(name string) (Domain, error)
+	// DefineDomain defines a persistent domain from XML.
+	DefineDomain(xml string) (Domain, error)
+	// CreateVolume makes a volume in a storage pool and returns its path.
+	CreateVolume(pool, name, format string, capacity uint64) (string, error)
+	// DeleteVolume removes a volume made by CreateVolume.
+	DeleteVolume(pool, name string) error
 	IsAlive() (bool, error)
 	Close() error
 }
@@ -53,6 +61,8 @@ type Domain interface {
 	Reboot() error
 	Suspend() error
 	Resume() error
+	// OpenConsole opens the first pty console as a byte stream.
+	OpenConsole() (io.ReadWriteCloser, error)
 	Free() error
 }
 
@@ -363,6 +373,27 @@ func (h *Hypervisor) VNCEndpoint(_ context.Context, uuid string) (hypervisor.End
 		return err
 	})
 	return ep, err
+}
+
+// SerialConsole opens the running VM's serial console. libvirt allows one client
+// per console; a second one fails with libvirt's own "in use" error.
+func (h *Hypervisor) SerialConsole(_ context.Context, uuid string) (io.ReadWriteCloser, error) {
+	var console io.ReadWriteCloser
+	err := h.withDomain(uuid, func(d Domain) error {
+		if !running(d) {
+			return hypervisor.ErrInvalidState
+		}
+		xmlDesc, err := d.XML()
+		if err != nil {
+			return err
+		}
+		if !HasSerialConsole(xmlDesc) {
+			return fmt.Errorf("%w: the VM has no serial console (add a console of type pty)", hypervisor.ErrNoConsole)
+		}
+		console, err = d.OpenConsole()
+		return err
+	})
+	return console, err
 }
 
 func (h *Hypervisor) withDomain(uuid string, fn func(Domain) error) error {

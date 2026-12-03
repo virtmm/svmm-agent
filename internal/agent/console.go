@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"net"
-	"time"
 
 	"go.uber.org/zap"
 
@@ -14,22 +12,20 @@ import (
 )
 
 const (
-	consoleDialTimeout = 5 * time.Second
 	// consoleChunk bounds one frame; noVNC reads are small, framebuffer updates are not.
 	consoleChunk = 32 * 1024
 )
 
-// runConsole relays one console session: it dials the VM's local VNC endpoint,
+// runConsole relays one console session: it connects to the VM's console (VNC or serial),
 // opens the ConsoleTunnel stream, introduces itself with the session key and then
 // copies bytes both ways until either side ends. The agent only ever dials the
 // endpoint it read from the VM's own XML, never an address from the server.
 func (a *Agent) runConsole(ctx context.Context, c commands.Console) {
-	log := a.opts.Logger.With(zap.String("network", c.Endpoint.Network), zap.String("address", c.Endpoint.Address))
+	log := a.opts.Logger.With(zap.String("console", c.Label))
 
-	dialer := net.Dialer{Timeout: consoleDialTimeout}
-	local, err := dialer.DialContext(ctx, c.Endpoint.Network, c.Endpoint.Address)
+	local, err := c.Open(ctx)
 	if err != nil {
-		log.Warn("console: cannot reach the VM's VNC", zap.Error(err))
+		log.Warn("console: cannot reach the VM", zap.Error(err))
 		return
 	}
 	defer func() { _ = local.Close() }()
