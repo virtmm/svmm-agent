@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 
 	lv "libvirt.org/go/libvirt"
 )
@@ -15,10 +16,15 @@ func Dial(uri string) (Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &realConn{c}, nil
+	return &realConn{Connect: c}, nil
 }
 
-type realConn struct{ *lv.Connect }
+type realConn struct {
+	*lv.Connect
+
+	statsMu    sync.Mutex
+	statsTried map[string]bool
+}
 
 func (c *realConn) IsAlive() (bool, error) { return c.Connect.IsAlive() }
 
@@ -182,4 +188,62 @@ func volumeXML(name, format string, capacity uint64) string {
 	vol.Target.Format.Type = format
 	out, _ := xml.Marshal(vol)
 	return string(out)
+}
+
+func (c *realConn) DomainCapabilities(arch string) (string, error) {
+	return c.GetDomainCapabilities("", arch, "", "", 0)
+}
+
+// memoryStatsPeriod is how often (s) the guest's balloon driver reports memory
+// statistics. Without it there is no "usable" memory and so no memory usage.
+const memoryStatsPeriod = 10
+
+// DomainStats samples the running domains. The first time a domain is seen it asks
+// libvirt for balloon statistics; if that fails (no balloon device) it is not tried
+// again, and the domain reports CPU usage only.
+func (c *realConn) DomainStats() ([]DomainStat, error) {
+	all, err := c.GetAllDomainStats(nil,
+		lv.DOMAIN_STATS_STATE|lv.DOMAIN_STATS_BALLOON|lv.DOMAIN_STATS_VCPU,
+		lv.CONNECT_GET_ALL_DOMAINS_STATS_RUNNING)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DomainStat, 0, len(all))
+	for i := range all {
+		st := &all[i]
+		uuid, err := st.Domain.GetUUIDString()
+		if err == nil {
+			c.enableMemoryStats(uuid, st.Domain)
+			out = append(out, toDomainStat(uuid, st))
+		}
+		_ = st.Domain.Free()
+	}
+	return out, nil
+}
+
+func toDomainStat(uuid string, st *lv.DomainStats) DomainStat {
+	d := DomainStat{UUID: uuid}
+	for _, v := range st.Vcpu {
+		if v.TimeSet {
+			d.VcpuTimes = append(d.VcpuTimes, v.Time)
+		}
+	}
+	if b := st.Balloon; b != nil {
+		d.BalloonCurrent, d.BalloonCurrentSet = b.Current, b.CurrentSet
+		d.BalloonUsable, d.BalloonUsableSet = b.Usable, b.UsableSet
+	}
+	return d
+}
+
+func (c *realConn) enableMemoryStats(uuid string, d *lv.Domain) {
+	c.statsMu.Lock()
+	defer c.statsMu.Unlock()
+	if c.statsTried == nil {
+		c.statsTried = map[string]bool{}
+	}
+	if c.statsTried[uuid] {
+		return
+	}
+	c.statsTried[uuid] = true
+	_ = d.SetMemoryStatsPeriod(memoryStatsPeriod, lv.DOMAIN_MEM_LIVE)
 }

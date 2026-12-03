@@ -42,6 +42,7 @@ Priority: flags > environment > defaults.
 | `-server` | `SVMM_SERVER_ADDR` | `localhost:50051` | gRPC server |
 | `-agent-id` | `AGENT_ID` | `svma-<hostname>` | agent identity; sent as the CloudEvent `source` |
 | `-heartbeat-interval` | `HEARTBEAT_INTERVAL` | `30s` | |
+| `-usage-interval` | `USAGE_INTERVAL` | `10s` | CPU and memory usage reports of running VMs; `0` disables |
 | `-insecure` | `SVMM_INSECURE` | `false` | disable TLS (development only) |
 
 ## Layout

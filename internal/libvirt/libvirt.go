@@ -39,6 +39,11 @@ type Conn interface {
 	ListDomains() ([]Domain, error)
 	LookupDomain(uuid string) (Domain, error)
 	LookupDomainByName(name string) (Domain, error)
+	// DomainCapabilities returns libvirt's domain capabilities XML for an architecture
+	// (default machine type).
+	DomainCapabilities(arch string) (string, error)
+	// DomainStats samples the running domains.
+	DomainStats() ([]DomainStat, error)
 	// DefineDomain defines a persistent domain from XML.
 	DefineDomain(xml string) (Domain, error)
 	// CreateVolume makes a volume in a storage pool and returns its path.
@@ -210,6 +215,11 @@ func (h *Hypervisor) capabilities(c Conn, caps string) *agentv1.HostCapabilities
 		out.MaxVcpus = uint32(n)
 	}
 	out.HardwareVirtualization, out.GuestArchitectures = guests(caps)
+	if arch := hostFor(caps).Arch; arch != "" {
+		if dc, err := c.DomainCapabilities(arch); err == nil {
+			out.Domain, _ = domainCapabilities(dc, caps, arch)
+		}
+	}
 	for _, tool := range tools {
 		if _, err := h.findTool(tool); err == nil {
 			out.AvailableTools = append(out.AvailableTools, tool)

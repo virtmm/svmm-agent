@@ -41,3 +41,26 @@ func TestInvalidInterval(t *testing.T) {
 		t.Fatal("expected error for zero interval")
 	}
 }
+
+func TestUsageInterval(t *testing.T) {
+	cfg, _ := config.Load(nil, env(nil), host)
+	if cfg.UsageInterval != config.DefaultUsageInterval {
+		t.Fatalf("default = %v", cfg.UsageInterval)
+	}
+	cfg, err := config.Load([]string{"-usage-interval", "0s"}, env(nil), host)
+	if err != nil || cfg.UsageInterval != 0 {
+		t.Fatalf("0 disables: %v %v", cfg.UsageInterval, err)
+	}
+	cfg, _ = config.Load(nil, env(map[string]string{"USAGE_INTERVAL": "3s"}), host)
+	if cfg.UsageInterval.Seconds() != 3 {
+		t.Fatalf("env = %v", cfg.UsageInterval)
+	}
+	for _, bad := range []string{"nope", "-5s"} {
+		if _, err := config.Load(nil, env(map[string]string{"USAGE_INTERVAL": bad}), host); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if _, err := config.Load([]string{"-usage-interval", "-1s"}, env(nil), host); err == nil {
+		t.Error("negative flag accepted")
+	}
+}

@@ -1,0 +1,112 @@
+package libvirt_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/virtmm/svmm-agent/internal/libvirt"
+)
+
+const domcapsXML = `<domainCapabilities><path>/usr/bin/qemu-system-x86_64</path><domain>kvm</domain>
+<machine>pc-q35-9.0</machine><arch>x86_64</arch><vcpu max='4096'/>
+<os supported='yes'><enum name='firmware'><value>bios</value><value>efi</value></enum>
+<loader supported='yes'><value>/usr/share/OVMF/OVMF_CODE.fd</value></loader></os>
+<cpu><mode name='host-model' supported='yes'><model fallback='forbid'>Skylake-Client</model></mode>
+<mode name='custom' supported='yes'><model usable='yes'>Skylake-Client</model><model usable='no'>Cascadelake</model><model usable='unknown'>Nehalem</model></mode></cpu>
+<devices><disk supported='yes'><enum name='bus'><value>virtio</value><value>sata</value></enum></disk>
+<graphics supported='yes'><enum name='type'><value>vnc</value><value>spice</value></enum></graphics>
+<tpm supported='yes'><enum name='model'><value>tpm-tis</value></enum></tpm>
+<interface supported='yes'><enum name='backendType'><value>passt</value></enum></interface></devices></domainCapabilities>`
+
+const capsWithSnapshots = `<capabilities><host><uuid>host-1</uuid></host>
+<guest><os_type>hvm</os_type><arch name="x86_64"><domain type="kvm"/></arch>
+<features><disksnapshot default='yes' toggle='no'/><externalSnapshot/></features></guest></capabilities>`
+
+type capsConn struct {
+	*fakeConn
+	domcaps string
+	stats   []libvirt.DomainStat
+	err     error
+}
+
+func (c capsConn) GetCapabilities() (string, error)           { return capsWithSnapshots, nil }
+func (c capsConn) DomainCapabilities(string) (string, error)  { return c.domcaps, c.err }
+func (c capsConn) DomainStats() ([]libvirt.DomainStat, error) { return c.stats, c.err }
+
+func hvWith(c capsConn) *libvirt.Hypervisor {
+	c.fakeConn = &fakeConn{}
+	return libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+}
+
+func TestRegistrationReportsDomainCapabilities(t *testing.T) {
+	reg, err := hvWith(capsConn{domcaps: domcapsXML}).Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := reg.GetCapabilities().GetDomain()
+	if d.GetArch() != "x86_64" || d.GetMachine() != "pc-q35-9.0" || d.GetMaxVcpus() != 4096 || !d.GetUefi() {
+		t.Fatalf("domain = %v", d)
+	}
+	if got := d.GetFirmwareValues(); len(got) != 2 || got[1] != "efi" {
+		t.Fatalf("firmware = %v", got)
+	}
+	// "usable=no" models are left out.
+	if got := d.GetCpuModels(); len(got) != 2 || got[0] != "Skylake-Client" || got[1] != "Nehalem" || d.GetCpuHostModel() != "Skylake-Client" {
+		t.Fatalf("cpu models = %v host=%s", got, d.GetCpuHostModel())
+	}
+	if len(d.GetDiskBusTypes()) != 2 || !d.GetSpice() || !d.GetVnc() || !d.GetTpm() {
+		t.Fatalf("devices = %v", d)
+	}
+	if got := d.GetInterfaceBackends(); len(got) != 1 || got[0] != "passt" {
+		t.Fatalf("backends = %v", got)
+	}
+	if !d.GetDiskSnapshot() || !d.GetExternalSnapshot() {
+		t.Fatalf("snapshots = %v", d)
+	}
+}
+
+func TestDomainCapabilitiesAreBestEffort(t *testing.T) {
+	for name, c := range map[string]capsConn{
+		"libvirt fails": {err: errors.New("boom")},
+		"bad xml":       {domcaps: "<nope"},
+	} {
+		reg, err := hvWith(c).Registration(context.Background())
+		if err != nil || reg.GetCapabilities().GetDomain() != nil {
+			t.Errorf("%s: err=%v domain=%v", name, err, reg.GetCapabilities().GetDomain())
+		}
+	}
+}
+
+func TestUsageSamples(t *testing.T) {
+	hv := hvWith(capsConn{stats: []libvirt.DomainStat{
+		{UUID: "a", VcpuTimes: []uint64{100, 250}, BalloonCurrent: 1024, BalloonCurrentSet: true, BalloonUsable: 256, BalloonUsableSet: true},
+		{UUID: "no-driver", VcpuTimes: []uint64{5}, BalloonCurrent: 2048, BalloonCurrentSet: true},
+		{UUID: "weird", BalloonCurrent: 10, BalloonCurrentSet: true, BalloonUsable: 20, BalloonUsableSet: true},
+		{UUID: "no-balloon"},
+	}})
+	got, err := hv.Usage(context.Background())
+	if err != nil || len(got) != 4 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	a := got[0]
+	if a.GetVmUuid() != "a" || a.GetVcpus() != 2 || a.GetCpuTimeNs() != 350 || a.GetMemoryTotalBytes() != 1<<20 ||
+		a.GetMemoryUsedBytes() != 768<<10 || !a.GetMemoryUsedKnown() || a.GetObservedAt() == nil {
+		t.Fatalf("a = %v", a)
+	}
+	if s := got[1]; s.GetMemoryUsedKnown() || s.GetMemoryTotalBytes() != 2<<20 {
+		t.Fatalf("no driver = %v", s)
+	}
+	if got[2].GetMemoryUsedKnown() {
+		t.Fatal("usable above total must be unknown")
+	}
+	if s := got[3]; s.GetMemoryTotalBytes() != 0 || s.GetVcpus() != 0 {
+		t.Fatalf("no balloon = %v", s)
+	}
+}
+
+func TestUsageFailure(t *testing.T) {
+	if _, err := hvWith(capsConn{err: errors.New("down")}).Usage(context.Background()); err == nil {
+		t.Fatal("error swallowed")
+	}
+}

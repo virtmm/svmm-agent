@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"time"
@@ -41,6 +42,7 @@ type Hypervisor struct {
 	// order keeps ListVMs stable.
 	order []string
 	seq   int
+	usage map[string]*usageState
 }
 
 var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
@@ -113,6 +115,13 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 			MaxVcpus:               255,
 			GuestArchitectures:     []string{"aarch64", "x86_64"},
 			AvailableTools:         []string{"qemu-img", "swtpm"},
+			Domain: &agentv1.DomainCapabilities{
+				Arch: "x86_64", Machine: "q35", MaxVcpus: 255, Uefi: true,
+				FirmwareValues: []string{"bios", "efi"}, CpuHostModel: "Fake-CPU",
+				CpuModels:    []string{"Fake-CPU", "Fake-CPU-v2"},
+				DiskBusTypes: []string{"virtio", "sata", "scsi", "usb"},
+				Vnc:          true, Tpm: true, DiskSnapshot: true, ExternalSnapshot: true,
+			},
 		},
 	}, nil
 }
@@ -335,4 +344,51 @@ func memoryBytes(v uint, unit string) uint64 {
 		return uint64(v) << 30
 	}
 	return uint64(v) << 10
+}
+
+// usageState is the running counter of one fake VM.
+type usageState struct {
+	at    time.Time
+	cpuNs uint64
+}
+
+// Usage fabricates plausible numbers for the running VMs: a load that wanders
+// between about 5 % and 95 % of the VM's vCPUs (different for each VM) and memory
+// use between 30 % and 70 % of what the VM has. The CPU counter only ever grows,
+// and restarts at zero when a VM was off.
+func (h *Hypervisor) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.usage == nil {
+		h.usage = map[string]*usageState{}
+	}
+	now := time.Now()
+	var out []*agentv1.VmUsage_Sample
+	for i, uuid := range h.order {
+		vm := h.vms[uuid]
+		if vm.GetState() != agentv1.Vm_STATE_RUNNING {
+			delete(h.usage, uuid)
+			continue
+		}
+		st, ok := h.usage[uuid]
+		if !ok {
+			st = &usageState{at: now}
+			h.usage[uuid] = st
+		}
+		phase := float64(i)*1.7 + float64(now.Unix())/40
+		load := 0.5 + 0.45*math.Sin(phase)
+		st.cpuNs += uint64(now.Sub(st.at).Seconds() * load * float64(vm.GetVcpus()) * 1e9)
+		st.at = now
+		memFrac := 0.5 + 0.2*math.Sin(phase/3)
+		out = append(out, &agentv1.VmUsage_Sample{
+			VmUuid:           uuid,
+			ObservedAt:       timestamppb.New(now),
+			Vcpus:            vm.GetVcpus(),
+			CpuTimeNs:        st.cpuNs,
+			MemoryTotalBytes: vm.GetMemoryBytes(),
+			MemoryUsedBytes:  uint64(float64(vm.GetMemoryBytes()) * memFrac),
+			MemoryUsedKnown:  true,
+		})
+	}
+	return out, nil
 }

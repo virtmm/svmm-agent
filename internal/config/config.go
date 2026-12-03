@@ -18,6 +18,8 @@ type Config struct {
 	AgentID string
 	// HeartbeatInterval is the time between heartbeats.
 	HeartbeatInterval time.Duration
+	// UsageInterval is the time between usage reports; zero disables them.
+	UsageInterval time.Duration
 	// Insecure disables TLS. Only for development: there is no transport
 	// security or authentication yet.
 	Insecure bool
@@ -30,6 +32,7 @@ type Config struct {
 const (
 	DefaultServerAddr        = "localhost:50051"
 	DefaultHeartbeatInterval = 30 * time.Second
+	DefaultUsageInterval     = 10 * time.Second
 )
 
 // Load parses args (without the program name) and the environment.
@@ -38,6 +41,7 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		ServerAddr:        firstNonEmpty(getenv("SVMM_SERVER_ADDR"), DefaultServerAddr),
 		AgentID:           getenv("AGENT_ID"),
 		HeartbeatInterval: DefaultHeartbeatInterval,
+		UsageInterval:     DefaultUsageInterval,
 		Insecure:          getenv("SVMM_INSECURE") == "true",
 		LibvirtURI:        getenv("LIBVIRT_URI"),
 	}
@@ -49,14 +53,26 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		cfg.HeartbeatInterval = d
 	}
 
+	if v := getenv("USAGE_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < 0 {
+			return Config{}, fmt.Errorf("USAGE_INTERVAL: not a duration of zero or more: %q", v)
+		}
+		cfg.UsageInterval = d
+	}
+
 	fs := flag.NewFlagSet("svmm-agent", flag.ContinueOnError)
 	fs.StringVar(&cfg.ServerAddr, "server", cfg.ServerAddr, "SVMM gRPC server address")
 	fs.StringVar(&cfg.AgentID, "agent-id", cfg.AgentID, "agent ID (default svma-<hostname>)")
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", cfg.HeartbeatInterval, "heartbeat interval")
+	fs.DurationVar(&cfg.UsageInterval, "usage-interval", cfg.UsageInterval, "interval of VM CPU and memory usage reports (0 disables)")
 	fs.BoolVar(&cfg.Insecure, "insecure", cfg.Insecure, "disable TLS (development only)")
 	fs.StringVar(&cfg.LibvirtURI, "libvirt-uri", cfg.LibvirtURI, "libvirt URI (default qemu:///system, qemu:///session on macOS)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
+	}
+	if cfg.UsageInterval < 0 {
+		return Config{}, fmt.Errorf("usage-interval must not be negative")
 	}
 
 	if cfg.AgentID == "" {

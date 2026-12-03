@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/fake"
@@ -238,5 +239,33 @@ func TestFakeDefineAndCreateVM(t *testing.T) {
 	spec.Name, spec.Disk = "existing", &agentv1.VmSpec_Disk{Kind: agentv1.VmSpec_Disk_KIND_EXISTING, Path: "/a.img"}
 	if _, err := h.CreateVM(ctx, spec, false); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFakeUsage(t *testing.T) {
+	h := fake.New(fake.Config{AgentID: "a", HostUUID: "h", Hostname: "n", VMs: 3})
+	first, err := h.Usage(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// VM 2 is shut off: no sample.
+	if len(first) != 2 {
+		t.Fatalf("samples = %d", len(first))
+	}
+	time.Sleep(20 * time.Millisecond)
+	second, _ := h.Usage(context.Background())
+	for i, s := range second {
+		if s.GetCpuTimeNs() < first[i].GetCpuTimeNs() || !s.GetMemoryUsedKnown() || s.GetMemoryUsedBytes() > s.GetMemoryTotalBytes() {
+			t.Fatalf("sample %d: %v then %v", i, first[i], s)
+		}
+	}
+	// Stopping a VM drops its sample.
+	_ = h.StopVM(context.Background(), first[0].GetVmUuid(), true)
+	third, _ := h.Usage(context.Background())
+	if len(third) != 1 {
+		t.Fatalf("after stop: %d", len(third))
+	}
+	if reg, _ := h.Registration(context.Background()); !reg.GetCapabilities().GetDomain().GetUefi() {
+		t.Fatal("fake reports no domain capabilities")
 	}
 }

@@ -5,6 +5,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -30,6 +31,9 @@ type stream = grpc.BidiStreamingClient[cloudeventsv1.CloudEvent, cloudeventsv1.C
 type Options struct {
 	AgentID           string
 	HeartbeatInterval time.Duration
+	// UsageInterval is the time between usage reports (CPU and memory of the running
+	// VMs). Zero disables them.
+	UsageInterval time.Duration
 	// ReconnectMin and ReconnectMax bound the exponential backoff between
 	// connection attempts. Zero values use 1s and 30s.
 	ReconnectMin time.Duration
@@ -126,6 +130,9 @@ func (a *Agent) session(ctx context.Context) error {
 		return err
 	}
 
+	if a.opts.UsageInterval > 0 {
+		go a.usageLoop(ctx, out)
+	}
 	recvErr := make(chan error, 1)
 	go func() { recvErr <- a.receive(ctx, st, out) }()
 
@@ -145,6 +152,51 @@ func (a *Agent) session(ctx context.Context) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// DefaultUsageInterval is how often usage is reported unless configured otherwise.
+const DefaultUsageInterval = 10 * time.Second
+
+// usageLoop reports the usage of the running VMs now and then every interval, until
+// ctx ends or the stream fails. A hypervisor that cannot sample ends it at once.
+func (a *Agent) usageLoop(ctx context.Context, out *sender) {
+	ticker := time.NewTicker(a.opts.UsageInterval)
+	defer ticker.Stop()
+	for {
+		switch err := a.sendUsage(ctx, out); {
+		case err == nil:
+		case errors.Is(err, hypervisor.ErrUnsupported):
+			return
+		case errors.Is(err, errSend):
+			return
+		default:
+			// Libvirt may be restarting: the next tick tries again.
+			a.opts.Logger.Debug("usage not collected", zap.Error(err))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// errSend marks a failure to write to the stream, which ends the session anyway.
+var errSend = errors.New("send failed")
+
+func (a *Agent) sendUsage(ctx context.Context, out *sender) error {
+	samples, err := a.hypervis.Usage(ctx)
+	if err != nil {
+		return err
+	}
+	ev, err := events.NewVMUsage(a.Source(), samples, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := out.send(ev); err != nil {
+		return fmt.Errorf("%w: %v", errSend, err)
+	}
+	return nil
 }
 
 func (a *Agent) sendHeartbeat(out *sender) error {

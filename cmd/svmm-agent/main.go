@@ -62,6 +62,7 @@ func run() error {
 	a := agent.New(agentv1.NewAgentServiceClient(conn), agent.Options{
 		AgentID:           cfg.AgentID,
 		HeartbeatInterval: cfg.HeartbeatInterval,
+		UsageInterval:     cfg.UsageInterval,
 		Hypervisor:        hv,
 		Logger:            logger,
 	})
