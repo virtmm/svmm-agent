@@ -41,6 +41,7 @@ func run() error {
 		session  = flag.Bool("session", false, "report a qemu:///session connection")
 		user     = flag.String("user", "", "session user")
 		vms      = flag.Int("vms", 3, "number of VMs to report")
+		vncAddr  = flag.String("vnc-addr", "", "host:port of a local VNC server (for example a qemu -vnc :1 or a Xvnc) that every running fake VM relays its console to")
 		interval = flag.Duration("heartbeat-interval", 30*time.Second, "heartbeat interval")
 	)
 	flag.Parse()
@@ -64,7 +65,7 @@ func run() error {
 		AgentID:           *agentID,
 		HeartbeatInterval: *interval,
 		Hypervisor: fake.New(fake.Config{
-			AgentID: *agentID, HostUUID: *hostUUID, Hostname: *hostname,
+			AgentID: *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
 			Session: *session, User: *user, VMs: *vms,
 		}),
 	})

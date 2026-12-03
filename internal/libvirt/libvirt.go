@@ -344,6 +344,27 @@ func (h *Hypervisor) ResumeVM(_ context.Context, uuid string) error {
 	})
 }
 
+// VNCEndpoint finds where the running VM's VNC server listens. Consoles are only
+// offered on system connections.
+func (h *Hypervisor) VNCEndpoint(_ context.Context, uuid string) (hypervisor.Endpoint, error) {
+	if connectionType(h.uri) != agentv1.Registration_CONNECTION_TYPE_SYSTEM {
+		return hypervisor.Endpoint{}, fmt.Errorf("%w: consoles need a system connection", hypervisor.ErrNoConsole)
+	}
+	var ep hypervisor.Endpoint
+	err := h.withDomain(uuid, func(d Domain) error {
+		if !running(d) {
+			return hypervisor.ErrInvalidState
+		}
+		xmlDesc, err := d.XML()
+		if err != nil {
+			return err
+		}
+		ep, err = VNCEndpoint(xmlDesc)
+		return err
+	})
+	return ep, err
+}
+
 func (h *Hypervisor) withDomain(uuid string, fn func(Domain) error) error {
 	d, err := h.lookup(uuid)
 	if err != nil {

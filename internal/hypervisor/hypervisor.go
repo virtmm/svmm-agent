@@ -18,7 +18,19 @@ var (
 	// ErrInvalidState means the VM's current state does not allow the operation,
 	// for example rebooting a VM that is shut off.
 	ErrInvalidState = errors.New("operation not allowed in the vm's current state")
+	// ErrNoConsole means the VM has no console the agent may relay: none
+	// configured, or it is reachable from the network, or this connection does not
+	// support consoles.
+	ErrNoConsole = errors.New("no usable console")
 )
+
+// Endpoint is where a local service listens, to be dialled with net.Dial.
+type Endpoint struct {
+	// Network is "unix" or "tcp".
+	Network string
+	// Address is a socket path, or host:port on the loopback interface.
+	Address string
+}
 
 // Hypervisor reads and controls the VMs of one libvirt connection.
 //
@@ -43,6 +55,11 @@ type Hypervisor interface {
 	PauseVM(ctx context.Context, uuid string) error
 	// ResumeVM resumes a paused VM. ErrInvalidState when it is shut off.
 	ResumeVM(ctx context.Context, uuid string) error
+	// VNCEndpoint returns where the running VM's VNC server listens. Only a unix
+	// socket or the loopback interface qualifies; anything reachable from the
+	// network is refused with ErrNoConsole, as are session connections. A VM that
+	// is not running gives ErrInvalidState.
+	VNCEndpoint(ctx context.Context, uuid string) (Endpoint, error)
 }
 
 // Unsupported is the hypervisor of an agent with no libvirt access yet: every
@@ -61,3 +78,6 @@ func (Unsupported) StopVM(context.Context, string, bool) error         { return 
 func (Unsupported) RebootVM(context.Context, string) error             { return ErrUnsupported }
 func (Unsupported) PauseVM(context.Context, string) error              { return ErrUnsupported }
 func (Unsupported) ResumeVM(context.Context, string) error             { return ErrUnsupported }
+func (Unsupported) VNCEndpoint(context.Context, string) (Endpoint, error) {
+	return Endpoint{}, ErrUnsupported
+}

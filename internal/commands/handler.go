@@ -23,8 +23,18 @@ type Outcome struct {
 	Result    *agentv1.CommandResult
 	// ChangedVM is the UUID of a VM whose state may have changed (report it).
 	ChangedVM string
+	// Console, when set, is a console tunnel to open once the result is sent.
+	Console *Console
 	// Refresh asks for a full report (registration, all VMs, sync marker).
 	Refresh bool
+}
+
+// Console describes a tunnel the agent must open after accepting open_console.
+type Console struct {
+	// SessionKey is the secret the server expects as the tunnel's first frame.
+	SessionKey string
+	// Endpoint is the local VNC server to relay to.
+	Endpoint hypervisor.Endpoint
 }
 
 // Handler runs commands against a hypervisor.
@@ -46,7 +56,7 @@ func New(hv hypervisor.Hypervisor, timeout time.Duration) *Handler {
 func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	switch ev.GetType() {
 	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
-		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM:
+		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole:
 		return true
 	}
 	return false
@@ -72,6 +82,8 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.ChangedVM = vmAction(ctx, ev, "pause_vm", events.ParsePauseVM, h.hv.PauseVM)
 	case events.TypeResumeVM:
 		out.Result, out.ChangedVM = vmAction(ctx, ev, "resume_vm", events.ParseResumeVM, h.hv.ResumeVM)
+	case events.TypeOpenConsole:
+		out.Result, out.Console = h.openConsole(ctx, ev)
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:
@@ -132,6 +144,23 @@ func vmAction[T uuidCommand](
 	return success(), cmd.GetVmUuid()
 }
 
+// openConsole checks that the VM has a console the agent may relay. The tunnel
+// itself is opened by the caller after this result is sent.
+func (h *Handler) openConsole(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, *Console) {
+	cmd, err := events.ParseOpenConsole(ev)
+	if err != nil || cmd.GetVmUuid() == "" || cmd.GetSessionKey() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "open_console needs a vm_uuid and a session_key"), nil
+	}
+	if cmd.GetKind() != agentv1.OpenConsoleCommand_KIND_VNC {
+		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, "only VNC consoles are supported"), nil
+	}
+	ep, err := h.hv.VNCEndpoint(ctx, cmd.GetVmUuid())
+	if err != nil {
+		return fromError(err), nil
+	}
+	return success(), &Console{SessionKey: cmd.GetSessionKey(), Endpoint: ep}
+}
+
 func (h *Handler) fullRefresh(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
 	if _, err := events.ParseFullRefresh(ev); err != nil {
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, err.Error()), false
@@ -155,6 +184,8 @@ func fromError(err error) *agentv1.CommandResult {
 	switch {
 	case errors.Is(err, hypervisor.ErrNotFound):
 		return failure(agentv1.CommandResult_ERROR_CODE_NOT_FOUND, err.Error())
+	case errors.Is(err, hypervisor.ErrNoConsole):
+		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, err.Error())
 	case errors.Is(err, hypervisor.ErrInvalidState):
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_STATE, err.Error())
 	case errors.Is(err, hypervisor.ErrUnsupported):

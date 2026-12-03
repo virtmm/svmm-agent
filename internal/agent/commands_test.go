@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,5 +294,129 @@ func TestWorkingLibvirtIsReportedOKWithHost(t *testing.T) {
 	}
 	if reg.GetLibvirtStatus() != agentv1.Registration_LIBVIRT_STATUS_OK || reg.GetHost().GetUuid() != "h1" {
 		t.Fatalf("registration = %v", reg)
+	}
+}
+
+// consoleServer is a cmdServer that also accepts console tunnels and echoes
+// every data frame back, prefixed with "echo:".
+type consoleServer struct {
+	*cmdServer
+	keys   chan string
+	frames chan []byte
+}
+
+func (s *consoleServer) ConsoleTunnel(stream grpc.BidiStreamingServer[agentv1.ConsoleFrame, agentv1.ConsoleFrame]) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	s.keys <- first.GetSessionKey()
+	for {
+		f, err := stream.Recv()
+		if err != nil {
+			return nil
+		}
+		s.frames <- f.GetData()
+		if err := stream.Send(&agentv1.ConsoleFrame{Data: append([]byte("from-server:"), f.GetData()...)}); err != nil {
+			return err
+		}
+	}
+}
+
+func TestOpenConsoleRelaysBytesBothWays(t *testing.T) {
+	// The "VNC server": prints a banner, then records what it is sent.
+	vnc, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vnc.Close() })
+	received := make(chan string, 1)
+	go func() {
+		c, err := vnc.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = c.Close() }()
+		_, _ = c.Write([]byte("RFB 003.008\n"))
+		buf := make([]byte, 64)
+		for {
+			n, err := c.Read(buf)
+			if n > 0 {
+				received <- string(buf[:n])
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	srv := &consoleServer{newCmdServer(), make(chan string, 1), make(chan []byte, 4)}
+	lis := bufconn.Listen(1 << 20)
+	gs := grpc.NewServer()
+	agentv1.RegisterAgentServiceServer(gs, srv)
+	go func() { _ = gs.Serve(lis) }()
+	t.Cleanup(gs.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return lis.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "k", VMs: 1, VNCAddr: vnc.Addr().String()})
+	vms, _ := hv.ListVMs(context.Background())
+	a := agent.New(agentv1.NewAgentServiceClient(conn), agent.Options{
+		AgentID: "a1", HeartbeatInterval: time.Hour, Hypervisor: hv,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go func() { _ = a.Run(ctx) }()
+
+	cmd, _ := events.NewOpenConsole(vms[0].GetUuid(), agentv1.OpenConsoleCommand_KIND_VNC, "secret-key", time.Now())
+	srv.cmds <- cmd
+
+	select {
+	case key := <-srv.keys:
+		if key != "secret-key" {
+			t.Fatalf("tunnel opened with key %q", key)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the agent did not open the tunnel")
+	}
+
+	// VM -> server: the banner arrives as data frames.
+	select {
+	case got := <-srv.frames:
+		if string(got) != "RFB 003.008\n"[:len(got)] {
+			t.Fatalf("server got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("banner did not reach the server")
+	}
+	// server -> VM: the echo the test server sent for the banner reaches the VNC side.
+	select {
+	case got := <-received:
+		if !strings.HasPrefix(got, "from-server:") {
+			t.Fatalf("VNC side got %q", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("bytes did not reach the VM")
+	}
+}
+
+func TestOpenConsoleIsRefusedWithoutAVNCAddress(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "k", VMs: 1})
+	vms, _ := hv.ListVMs(context.Background())
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 1)
+	nextEvent(t, srv.got) // heartbeat
+
+	cmd, _ := events.NewOpenConsole(vms[0].GetUuid(), agentv1.OpenConsoleCommand_KIND_VNC, "k", time.Now())
+	srv.cmds <- cmd
+	res := nextResult(t, srv.got, cmd.GetId())
+	if res.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_UNSUPPORTED {
+		t.Fatalf("result = %v", res)
 	}
 }

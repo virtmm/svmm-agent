@@ -222,3 +222,9 @@ func TestRebootPauseResume(t *testing.T) {
 		}
 	}
 }
+
+// newSystemHV is like newHV but connected through qemu:///system.
+func newSystemHV(state lv.DomainState) *libvirt.Hypervisor {
+	c := &fakeConn{dom: fakeDomain{uuid: "vm-1", name: "linux-vm", state: state}}
+	return libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+}

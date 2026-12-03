@@ -25,6 +25,7 @@ type Config struct {
 	Session  bool   // report a qemu:///session connection
 	User     string // session user
 	VMs      int    // number of VMs
+	VNCAddr  string // host:port the fake VMs' consoles relay to; empty = no console
 }
 
 // Hypervisor is an in-memory hypervisor. It is safe for concurrent use.
@@ -142,6 +143,24 @@ func (h *Hypervisor) StartVM(_ context.Context, uuid string) error {
 // graceful shutdown and a forced one alike.
 func (h *Hypervisor) StopVM(_ context.Context, uuid string, _ bool) error {
 	return h.setState(uuid, agentv1.Vm_STATE_SHUTOFF)
+}
+
+// VNCEndpoint returns the configured fake VNC address for a running VM, so the
+// console tunnel can be tried without libvirt.
+func (h *Hypervisor) VNCEndpoint(_ context.Context, uuid string) (hypervisor.Endpoint, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	vm, ok := h.vms[uuid]
+	if !ok {
+		return hypervisor.Endpoint{}, hypervisor.ErrNotFound
+	}
+	if vm.State != agentv1.Vm_STATE_RUNNING {
+		return hypervisor.Endpoint{}, hypervisor.ErrInvalidState
+	}
+	if h.cfg.VNCAddr == "" {
+		return hypervisor.Endpoint{}, fmt.Errorf("%w: the fake agent has no VNC address", hypervisor.ErrNoConsole)
+	}
+	return hypervisor.Endpoint{Network: "tcp", Address: h.cfg.VNCAddr}, nil
 }
 
 // RebootVM reboots a running VM; it stays running. A VM that is not running

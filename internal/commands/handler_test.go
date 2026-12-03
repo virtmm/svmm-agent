@@ -60,6 +60,52 @@ func (m *mock) ResumeVM(_ context.Context, uuid string) error {
 	return m.err
 }
 
+func (m *mock) VNCEndpoint(_ context.Context, uuid string) (hypervisor.Endpoint, error) {
+	m.calls = append(m.calls, "vnc:"+uuid)
+	return hypervisor.Endpoint{Network: "tcp", Address: "127.0.0.1:5900"}, m.err
+}
+
+func TestOpenConsole(t *testing.T) {
+	m := &mock{}
+	ev, _ := events.NewOpenConsole("vm-1", agentv1.OpenConsoleCommand_KIND_VNC, "key-1", time.Now())
+	out := commands.New(m, 0).Handle(context.Background(), ev)
+
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.Console == nil {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if out.Console.SessionKey != "key-1" || out.Console.Endpoint.Address != "127.0.0.1:5900" {
+		t.Fatalf("console = %+v", out.Console)
+	}
+	if out.ChangedVM != "" {
+		t.Fatal("opening a console must not report the VM")
+	}
+}
+
+func TestOpenConsoleFailures(t *testing.T) {
+	now := time.Now()
+	vnc := agentv1.OpenConsoleCommand_KIND_VNC
+
+	for name, tc := range map[string]struct {
+		vm, key string
+		kind    agentv1.OpenConsoleCommand_Kind
+		err     error
+		code    agentv1.CommandResult_ErrorCode
+	}{
+		"no vm":        {"", "k", vnc, nil, agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS},
+		"no key":       {"vm-1", "", vnc, nil, agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS},
+		"unknown kind": {"vm-1", "k", agentv1.OpenConsoleCommand_KIND_UNSPECIFIED, nil, agentv1.CommandResult_ERROR_CODE_UNSUPPORTED},
+		"not running":  {"vm-1", "k", vnc, hypervisor.ErrInvalidState, agentv1.CommandResult_ERROR_CODE_INVALID_STATE},
+		"no console":   {"vm-1", "k", vnc, hypervisor.ErrNoConsole, agentv1.CommandResult_ERROR_CODE_UNSUPPORTED},
+		"missing vm":   {"vm-1", "k", vnc, hypervisor.ErrNotFound, agentv1.CommandResult_ERROR_CODE_NOT_FOUND},
+	} {
+		ev, _ := events.NewOpenConsole(tc.vm, tc.kind, tc.key, now)
+		out := commands.New(&mock{err: tc.err}, 0).Handle(context.Background(), ev)
+		if out.Result.GetErrorCode() != tc.code || out.Console != nil {
+			t.Errorf("%s: %+v", name, out)
+		}
+	}
+}
+
 func TestRebootPauseResumeCommands(t *testing.T) {
 	now := time.Now()
 	reboot, _ := events.NewRebootVM("vm-1", now)

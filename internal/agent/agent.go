@@ -253,6 +253,11 @@ func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, o
 		return err
 	}
 
+	if outcome.Console != nil {
+		// The tunnel outlives this command: the receive loop must not wait for it.
+		go a.runConsole(ctx, *outcome.Console)
+	}
+
 	switch {
 	case outcome.Refresh:
 		return a.announce(ctx, out)
