@@ -157,7 +157,19 @@ func (h *Hypervisor) GetVM(_ context.Context, uuid string) (*agentv1.Vm, error) 
 	return proto.Clone(vm).(*agentv1.Vm), nil
 }
 
+// DeleteVM forgets a VM. The fake has no disks to remove.
+func (h *Hypervisor) DeleteVM(_ context.Context, uuid string, _ bool, _ []string) (hypervisor.Deleted, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.vms[uuid]; !ok {
+		return hypervisor.Deleted{}, hypervisor.ErrNotFound
+	}
+	delete(h.vms, uuid)
+	return hypervisor.Deleted{}, nil
+}
+
 // StartVM runs a VM. Starting a running VM is a no-op.
+
 func (h *Hypervisor) StartVM(_ context.Context, uuid string) error {
 	return h.setState(uuid, agentv1.Vm_STATE_RUNNING)
 }

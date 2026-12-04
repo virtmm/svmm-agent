@@ -56,6 +56,9 @@ type Conn interface {
 	DefineDomain(xml string) (Domain, error)
 	// CreateVolume makes a volume in a storage pool and returns its path.
 	CreateVolume(pool, name, format string, capacity uint64) (string, error)
+	// DeleteVolumeByPath removes the volume of a storage pool that is the file at path. A path
+	// no pool knows is an error.
+	DeleteVolumeByPath(path string) error
 	// DeleteVolume removes a volume made by CreateVolume.
 	DeleteVolume(pool, name string) error
 	IsAlive() (bool, error)
@@ -67,10 +70,15 @@ type Domain interface {
 	UUID() (string, error)
 	Name() (string, error)
 	Info() (*lv.DomainInfo, error)
+	// XML is the live description (ports allocated, devices hot-plugged); ConfigXML is the
+	// persistent definition, which is what an edit changes and what the next start uses.
 	XML() (string, error)
+	ConfigXML() (string, error)
 	Create() error
 	Shutdown() error
 	Destroy() error
+	// Undefine removes the definition with its NVRAM, snapshot metadata and managed save.
+	Undefine() error
 	Reboot() error
 	Suspend() error
 	Resume() error
@@ -469,7 +477,9 @@ func toVM(d Domain, now time.Time) (*agentv1.Vm, error) {
 	if err != nil {
 		return nil, err
 	}
-	xmlDesc, err := d.XML()
+	// The persistent definition: what an operator edits, and what shows a change that
+	// only a restart applies. A transient VM has only the live one.
+	xmlDesc, err := d.ConfigXML()
 	if err != nil {
 		return nil, err
 	}

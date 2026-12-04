@@ -26,6 +26,7 @@ type mock struct {
 	forced   bool
 	calls    []string
 	regCalls int
+	deleted  hypervisor.Deleted
 	block    bool
 	ref      hypervisor.VMRef
 }
@@ -485,5 +486,39 @@ func TestNetworkActionCommand(t *testing.T) {
 	out = h.Handle(context.Background(), ev2)
 	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND {
 		t.Fatalf("unknown network: %+v", out)
+	}
+}
+
+func (m *mock) DeleteVM(_ context.Context, uuid string, removeStorage bool, paths []string) (hypervisor.Deleted, error) {
+	m.calls = append(m.calls, fmt.Sprintf("delete:%s:%v:%v", uuid, removeStorage, paths))
+	return m.deleted, m.err
+}
+
+func TestDeleteVMCommand(t *testing.T) {
+	now := time.Now()
+	m := &mock{deleted: hypervisor.Deleted{Removed: []string{"/i/a.qcow2"}, Kept: []string{"/i/b (shared)"}}}
+	h := commands.New(m, 0)
+
+	ev, _ := events.NewDeleteVM("vm-1", true, []string{"/i/a.qcow2"}, now)
+	if !commands.IsCommand(ev) {
+		t.Fatal("delete_vm is not a command")
+	}
+	out := h.Handle(context.Background(), ev)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.RemovedVM != "vm-1" ||
+		m.calls[0] != "delete:vm-1:true:[/i/a.qcow2]" ||
+		out.Result.GetData()["removed"] != "/i/a.qcow2" || out.Result.GetData()["kept"] != "/i/b (shared)" {
+		t.Fatalf("out = %+v calls = %v", out, m.calls)
+	}
+
+	bad, _ := events.NewDeleteVM("", false, nil, now)
+	if out := h.Handle(context.Background(), bad); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.RemovedVM != "" {
+		t.Fatalf("no uuid: %+v", out)
+	}
+
+	m.err = hypervisor.ErrNotFound
+	m.deleted = hypervisor.Deleted{}
+	out = h.Handle(context.Background(), ev)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND || out.RemovedVM != "" {
+		t.Fatalf("unknown vm: %+v", out)
 	}
 }

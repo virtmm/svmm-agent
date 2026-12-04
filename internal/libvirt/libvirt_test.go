@@ -17,6 +17,8 @@ import (
 type fakeDomain struct {
 	uuid, name string
 	xml        string
+	configXML  string
+	undefined  *int
 	state      lv.DomainState
 	created    *int
 	shutdown   *int
@@ -37,9 +39,21 @@ func (d fakeDomain) XML() (string, error) {
 	}
 	return "<domain/>", nil
 }
+func (d fakeDomain) ConfigXML() (string, error) {
+	if d.configXML != "" {
+		return d.configXML, nil
+	}
+	return d.XML()
+}
 func (d fakeDomain) OpenConsole() (io.ReadWriteCloser, error) {
 	c, _ := net.Pipe()
 	return c, nil
+}
+func (d fakeDomain) Undefine() error {
+	if d.undefined != nil {
+		*d.undefined++
+	}
+	return nil
 }
 func (d fakeDomain) Create() error   { *d.created++; return d.createErr }
 func (d fakeDomain) Shutdown() error { *d.shutdown++; return nil }
@@ -60,6 +74,11 @@ type fakeConn struct {
 	createErr                 error
 
 	nets map[string]*fakeNet
+
+	undefined      int
+	others         []fakeDomain
+	removedByPath  []string
+	removeByPathOf map[string]error
 }
 
 const caps = `<capabilities><host><uuid>host-1</uuid></host>
@@ -84,7 +103,11 @@ func (c *fakeConn) GetMaxVcpus(string) (int, error)               { return 512, 
 func (c *fakeConn) IsAlive() (bool, error)                        { return true, nil }
 func (c *fakeConn) Close() error                                  { return nil }
 func (c *fakeConn) ListDomains() ([]libvirt.Domain, error) {
-	return []libvirt.Domain{c.domain()}, nil
+	doms := []libvirt.Domain{c.domain()}
+	for _, o := range c.others {
+		doms = append(doms, o)
+	}
+	return doms, nil
 }
 func (c *fakeConn) LookupDomain(uuid string) (libvirt.Domain, error) {
 	if uuid != c.dom.uuid {
@@ -96,6 +119,7 @@ func (c *fakeConn) domain() fakeDomain {
 	d := c.dom
 	d.created, d.shutdown, d.destroyed = &c.created, &c.shutdown, &c.destr
 	d.rebooted, d.suspended, d.resumed = &c.rebooted, &c.suspended, &c.resumed
+	d.undefined = &c.undefined
 	return d
 }
 
@@ -252,4 +276,21 @@ func TestRebootPauseResume(t *testing.T) {
 func newSystemHV(state lv.DomainState) *libvirt.Hypervisor {
 	c := &fakeConn{dom: fakeDomain{uuid: "vm-1", name: "linux-vm", state: state}}
 	return libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+}
+
+// The XML a VM is reported with is its persistent definition, not the live one: that is what
+// an edit changes, and what shows an edit that only the next start applies.
+func TestVMIsReportedWithItsPersistentXML(t *testing.T) {
+	c := &fakeConn{dom: fakeDomain{
+		uuid: "vm-1", name: "linux-vm", state: lv.DOMAIN_RUNNING,
+		xml: "<domain>live</domain>", configXML: "<domain>config</domain>",
+	}}
+	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+	vm, err := hv.GetVM(context.Background(), "vm-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.GetXml() != "<domain>config</domain>" {
+		t.Fatalf("xml = %q", vm.GetXml())
+	}
 }

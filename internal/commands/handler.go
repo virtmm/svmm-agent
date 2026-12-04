@@ -7,6 +7,7 @@ import (
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
@@ -26,6 +27,8 @@ type Outcome struct {
 	Result    *agentv1.CommandResult
 	// ChangedVM is the UUID of a VM whose state may have changed (report it).
 	ChangedVM string
+	// RemovedVM is the UUID of a VM that no longer exists (tell the server).
+	RemovedVM string
 	// Console, when set, is a console tunnel to open once the result is sent.
 	Console *Console
 	// Resources asks for a fresh report of the networks and storage pools.
@@ -65,7 +68,7 @@ func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	switch ev.GetType() {
 	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
 		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole,
-		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction:
+		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction, events.TypeDeleteVM:
 		return true
 	}
 	return false
@@ -97,6 +100,8 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.ChangedVM = h.defineVM(ctx, ev)
 	case events.TypeCreateVM:
 		out.Result, out.ChangedVM = h.createVM(ctx, ev)
+	case events.TypeDeleteVM:
+		out.Result, out.RemovedVM = h.deleteVM(ctx, ev)
 	case events.TypeCreateNetwork:
 		out.Result, out.Resources = h.createNetwork(ctx, ev)
 	case events.TypeNetworkAction:
@@ -141,7 +146,31 @@ func (h *Handler) stop(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agen
 	return success(), cmd.GetVmUuid()
 }
 
+// deleteVM removes a VM, and its disks when asked. The result data says which images went and
+// which stayed; the VM to forget is returned only when it is gone.
+func (h *Handler) deleteVM(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseDeleteVM(ev)
+	if err != nil || cmd.GetVmUuid() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "delete_vm needs a vm_uuid"), ""
+	}
+	deleted, err := h.hv.DeleteVM(ctx, cmd.GetVmUuid(), cmd.GetRemoveStorage(), cmd.GetRemovePaths())
+	res := success()
+	if err != nil {
+		res = fromError(err)
+	}
+	res.Data = map[string]string{
+		"vm_uuid": cmd.GetVmUuid(),
+		"removed": strings.Join(deleted.Removed, ","),
+		"kept":    strings.Join(deleted.Kept, ","),
+	}
+	if err != nil && len(deleted.Removed) == 0 {
+		return res, ""
+	}
+	return res, cmd.GetVmUuid()
+}
+
 // uuidCommand is the payload of the commands that only name a VM.
+
 type uuidCommand interface{ GetVmUuid() string }
 
 // vmAction runs a command whose only parameter is the VM UUID and returns its

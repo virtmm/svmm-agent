@@ -76,6 +76,13 @@ type Hypervisor interface {
 	// NetworkAction starts, stops or deletes a virtual network, or sets its autostart.
 	// ErrNotFound for an unknown network; ErrInvalidState for deleting an active one.
 	NetworkAction(ctx context.Context, name string, action agentv1.NetworkActionCommand_Action) error
+	// DeleteVM destroys the VM when it runs and removes its definition (NVRAM, snapshot
+	// metadata and managed save included). With removeStorage it also deletes the file
+	// disks the VM owns, never a CD-ROM, a read-only or shareable image, or one another VM
+	// uses. With paths it deletes exactly those, each of which must be a file disk of the VM
+	// (a CD-ROM or read-only one too, when picked) that no other VM uses; paths wins over
+	// removeStorage. ErrNotFound for an unknown VM.
+	DeleteVM(ctx context.Context, uuid string, removeStorage bool, paths []string) (Deleted, error)
 	// DefineVM defines a persistent VM from raw domain XML, which is passed to
 	// libvirt untouched, and starts it when start is set. When the VM was defined
 	// but could not be started the VMRef is still returned, with the error.
@@ -88,7 +95,16 @@ type Hypervisor interface {
 	CreateVM(ctx context.Context, spec *agentv1.VmSpec, start bool) (VMRef, error)
 }
 
+// Deleted says what happened to the disks of a deleted VM.
+type Deleted struct {
+	// Removed are the images that were deleted.
+	Removed []string
+	// Kept are the disks that were left, with the reason, when removal was asked for.
+	Kept []string
+}
+
 // VMRef names a VM that was just defined.
+
 type VMRef struct {
 	UUID string
 	Name string
@@ -118,6 +134,9 @@ func (Unsupported) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
 }
 func (Unsupported) Resources(context.Context) (*agentv1.HostResources, error) {
 	return nil, ErrUnsupported
+}
+func (Unsupported) DeleteVM(context.Context, string, bool, []string) (Deleted, error) {
+	return Deleted{}, ErrUnsupported
 }
 func (Unsupported) DefineVM(context.Context, string, bool) (VMRef, error) {
 	return VMRef{}, ErrUnsupported

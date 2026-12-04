@@ -347,13 +347,29 @@ func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, o
 		return a.announce(ctx, out)
 	case outcome.Resources:
 		return a.reportResources(ctx, out)
+	case outcome.RemovedVM != "":
+		return a.reportRemoved(ctx, out, outcome.RemovedVM)
 	case outcome.ChangedVM != "":
 		return a.reportVM(ctx, out, outcome.ChangedVM)
 	}
 	return nil
 }
 
+// reportRemoved tells the server a VM no longer exists. When the delete failed half way
+// the VM may still be there, so it is looked up and reported as it is.
+func (a *Agent) reportRemoved(ctx context.Context, out *sender, uuid string) error {
+	if _, err := a.hypervis.GetVM(ctx, uuid); err == nil {
+		return a.reportVM(ctx, out, uuid)
+	}
+	ev, err := events.NewVM(a.Source(), &agentv1.Vm{Uuid: uuid, Change: agentv1.Vm_CHANGE_REMOVED}, time.Now())
+	if err != nil {
+		return err
+	}
+	return out.send(ev)
+}
+
 // reportVM sends the current state of one VM (after a start or stop).
+
 func (a *Agent) reportVM(ctx context.Context, out *sender, uuid string) error {
 	vm, err := a.hypervis.GetVM(ctx, uuid)
 	if err != nil {

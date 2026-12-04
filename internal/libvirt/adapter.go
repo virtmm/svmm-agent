@@ -62,13 +62,17 @@ func (d *realDomain) UUID() (string, error)         { return d.GetUUIDString() }
 func (d *realDomain) Name() (string, error)         { return d.GetName() }
 func (d *realDomain) Info() (*lv.DomainInfo, error) { return d.GetInfo() }
 func (d *realDomain) XML() (string, error)          { return d.GetXMLDesc(0) }
+func (d *realDomain) ConfigXML() (string, error)    { return d.GetXMLDesc(lv.DOMAIN_XML_INACTIVE) }
 func (d *realDomain) Create() error                 { return d.Domain.Create() }
 func (d *realDomain) Shutdown() error               { return d.Domain.Shutdown() }
 func (d *realDomain) Destroy() error                { return d.Domain.Destroy() }
-func (d *realDomain) Free() error                   { return d.Domain.Free() }
-func (d *realDomain) Reboot() error                 { return d.Domain.Reboot(lv.DOMAIN_REBOOT_DEFAULT) }
-func (d *realDomain) Suspend() error                { return d.Domain.Suspend() }
-func (d *realDomain) Resume() error                 { return d.Domain.Resume() }
+func (d *realDomain) Undefine() error {
+	return d.UndefineFlags(lv.DOMAIN_UNDEFINE_MANAGED_SAVE | lv.DOMAIN_UNDEFINE_SNAPSHOTS_METADATA | lv.DOMAIN_UNDEFINE_NVRAM)
+}
+func (d *realDomain) Free() error    { return d.Domain.Free() }
+func (d *realDomain) Reboot() error  { return d.Domain.Reboot(lv.DOMAIN_REBOOT_DEFAULT) }
+func (d *realDomain) Suspend() error { return d.Domain.Suspend() }
+func (d *realDomain) Resume() error  { return d.Domain.Resume() }
 
 // OpenConsole opens the first pty console of the domain. The returned stream
 // reads what the guest writes to its serial port and writes to its input.
@@ -151,6 +155,15 @@ func (c *realConn) CreateVolume(pool, name, format string, capacity uint64) (str
 	}
 	defer func() { _ = vol.Free() }()
 	return vol.GetPath()
+}
+
+func (c *realConn) DeleteVolumeByPath(path string) error {
+	vol, err := c.LookupStorageVolByPath(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = vol.Free() }()
+	return vol.Delete(0)
 }
 
 func (c *realConn) DeleteVolume(pool, name string) error {

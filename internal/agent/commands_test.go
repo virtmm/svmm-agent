@@ -524,3 +524,25 @@ func TestNetworkCommandsReportTheResourcesAgain(t *testing.T) {
 		t.Fatal("lab still listed after delete")
 	}
 }
+
+func TestDeleteVMTellsTheServerTheVMIsGone(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 2})
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 2)
+	nextEvent(t, srv.got) // heartbeat
+
+	vm := "h1-a1-vm-1"
+	del, _ := events.NewDeleteVM(vm, true, nil, time.Now())
+	srv.cmds <- del
+	if res := nextResult(t, srv.got, del.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("result = %v", res)
+	}
+	gone, err := events.ParseVM(nextEvent(t, srv.got))
+	if err != nil || gone.GetUuid() != vm || gone.GetChange() != agentv1.Vm_CHANGE_REMOVED {
+		t.Fatalf("expected the VM reported as removed: %v %v", gone, err)
+	}
+	if _, err := hv.GetVM(context.Background(), vm); err == nil {
+		t.Fatal("the VM is still there")
+	}
+}

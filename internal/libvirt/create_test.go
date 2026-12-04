@@ -194,3 +194,11 @@ func TestCreateVMOnARMHostBuildsAarch64(t *testing.T) {
 		}
 	}
 }
+
+func (c *fakeConn) DeleteVolumeByPath(path string) error {
+	if err := c.removeByPathOf[path]; err != nil {
+		return err
+	}
+	c.removedByPath = append(c.removedByPath, path)
+	return nil
+}
