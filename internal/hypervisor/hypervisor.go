@@ -68,6 +68,8 @@ type Hypervisor interface {
 	// Usage samples the VMs that are running: one sample each, with cumulative vCPU
 	// time and memory. VMs that are not running have none.
 	Usage(ctx context.Context) ([]*agentv1.VmUsage_Sample, error)
+	// Resources lists the virtual networks and storage pools of the connection.
+	Resources(ctx context.Context) (*agentv1.HostResources, error)
 	// DefineVM defines a persistent VM from raw domain XML, which is passed to
 	// libvirt untouched, and starts it when start is set. When the VM was defined
 	// but could not be started the VMRef is still returned, with the error.
@@ -106,6 +108,9 @@ func (Unsupported) VNCEndpoint(context.Context, string) (Endpoint, error) {
 	return Endpoint{}, ErrUnsupported
 }
 func (Unsupported) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
+	return nil, ErrUnsupported
+}
+func (Unsupported) Resources(context.Context) (*agentv1.HostResources, error) {
 	return nil, ErrUnsupported
 }
 func (Unsupported) DefineVM(context.Context, string, bool) (VMRef, error) {

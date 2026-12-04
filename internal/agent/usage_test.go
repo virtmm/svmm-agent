@@ -100,3 +100,28 @@ func TestNoUsageWhenDisabled(t *testing.T) {
 		t.Fatal("usage collected although disabled")
 	}
 }
+
+func TestReportsHostResources(t *testing.T) {
+	srv := &fakeServer{got: make(chan *cloudeventsv1.CloudEvent, 256)}
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1})
+	a := agent.New(start(t, srv), agent.Options{
+		AgentID: "a1", HeartbeatInterval: time.Hour, ResourcesInterval: 20 * time.Millisecond, Hypervisor: hv,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	for range 2 {
+		for {
+			ev := next(t, srv.got)
+			if ev.GetType() != events.TypeHostResources {
+				continue
+			}
+			res, err := events.ParseHostResources(ev)
+			if err != nil || len(res.GetNetworks()) != 2 {
+				t.Fatalf("res=%v err=%v", res, err)
+			}
+			break
+		}
+	}
+}

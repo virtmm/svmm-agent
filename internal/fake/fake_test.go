@@ -269,3 +269,14 @@ func TestFakeUsage(t *testing.T) {
 		t.Fatal("fake reports no domain capabilities")
 	}
 }
+
+func TestFakeResources(t *testing.T) {
+	h := fake.New(fake.Config{AgentID: "a", HostUUID: "h", Hostname: "n", VMs: 3})
+	res, err := h.Resources(context.Background())
+	if err != nil || len(res.GetNetworks()) != 2 || len(res.GetPools()) != 2 {
+		t.Fatalf("res=%v err=%v", res, err)
+	}
+	if p := res.GetPools()[0]; p.GetVolumeCount() != 3 || p.GetAllocationBytes()+p.GetAvailableBytes() != p.GetCapacityBytes() {
+		t.Fatalf("pool = %v", p)
+	}
+}

@@ -72,13 +72,15 @@ func (c *fakeConn) GetCapabilities() (string, error) { return caps, nil }
 func (c *fakeConn) DomainCapabilities(string) (string, error) {
 	return "", errors.New("no domain capabilities")
 }
-func (c *fakeConn) DomainStats() ([]libvirt.DomainStat, error) { return nil, nil }
-func (c *fakeConn) GetLibVersion() (uint32, error)             { return 10010002, nil }
-func (c *fakeConn) GetVersion() (uint32, error)                { return 9001000, nil }
-func (c *fakeConn) GetType() (string, error)                   { return "QEMU", nil }
-func (c *fakeConn) GetMaxVcpus(string) (int, error)            { return 512, nil }
-func (c *fakeConn) IsAlive() (bool, error)                     { return true, nil }
-func (c *fakeConn) Close() error                               { return nil }
+func (c *fakeConn) DomainStats() ([]libvirt.DomainStat, error)    { return nil, nil }
+func (c *fakeConn) ListNetworks() ([]libvirt.NetworkInfo, error)  { return nil, nil }
+func (c *fakeConn) ListStoragePools() ([]libvirt.PoolInfo, error) { return nil, nil }
+func (c *fakeConn) GetLibVersion() (uint32, error)                { return 10010002, nil }
+func (c *fakeConn) GetVersion() (uint32, error)                   { return 9001000, nil }
+func (c *fakeConn) GetType() (string, error)                      { return "QEMU", nil }
+func (c *fakeConn) GetMaxVcpus(string) (int, error)               { return 512, nil }
+func (c *fakeConn) IsAlive() (bool, error)                        { return true, nil }
+func (c *fakeConn) Close() error                                  { return nil }
 func (c *fakeConn) ListDomains() ([]libvirt.Domain, error) {
 	return []libvirt.Domain{c.domain()}, nil
 }

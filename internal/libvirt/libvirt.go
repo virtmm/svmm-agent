@@ -44,6 +44,9 @@ type Conn interface {
 	DomainCapabilities(arch string) (string, error)
 	// DomainStats samples the running domains.
 	DomainStats() ([]DomainStat, error)
+	// ListNetworks and ListStoragePools describe the virtual networks and storage pools.
+	ListNetworks() ([]NetworkInfo, error)
+	ListStoragePools() ([]PoolInfo, error)
 	// DefineDomain defines a persistent domain from XML.
 	DefineDomain(xml string) (Domain, error)
 	// CreateVolume makes a volume in a storage pool and returns its path.

@@ -247,3 +247,53 @@ func (c *realConn) enableMemoryStats(uuid string, d *lv.Domain) {
 	c.statsTried[uuid] = true
 	_ = d.SetMemoryStatsPeriod(memoryStatsPeriod, lv.DOMAIN_MEM_LIVE)
 }
+
+func (c *realConn) ListNetworks() ([]NetworkInfo, error) {
+	nets, err := c.ListAllNetworks(0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NetworkInfo, 0, len(nets))
+	for i := range nets {
+		n := &nets[i]
+		info := NetworkInfo{}
+		info.Name, _ = n.GetName()
+		info.UUID, _ = n.GetUUIDString()
+		info.Active, _ = n.IsActive()
+		info.Persistent, _ = n.IsPersistent()
+		info.Autostart, _ = n.GetAutostart()
+		info.XML, _ = n.GetXMLDesc(0)
+		_ = n.Free()
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+func (c *realConn) ListStoragePools() ([]PoolInfo, error) {
+	pools, err := c.ListAllStoragePools(0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]PoolInfo, 0, len(pools))
+	for i := range pools {
+		p := &pools[i]
+		info := PoolInfo{}
+		info.Name, _ = p.GetName()
+		info.UUID, _ = p.GetUUIDString()
+		info.Active, _ = p.IsActive()
+		info.Persistent, _ = p.IsPersistent()
+		info.Autostart, _ = p.GetAutostart()
+		info.XML, _ = p.GetXMLDesc(0)
+		if info.Active {
+			if st, err := p.GetInfo(); err == nil {
+				info.Capacity, info.Allocation, info.Available = st.Capacity, st.Allocation, st.Available
+			}
+			if n, err := p.NumOfStorageVolumes(); err == nil && n > 0 {
+				info.VolumeCount = uint32(n)
+			}
+		}
+		_ = p.Free()
+		out = append(out, info)
+	}
+	return out, nil
+}

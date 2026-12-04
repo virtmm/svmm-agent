@@ -392,3 +392,30 @@ func (h *Hypervisor) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
 	}
 	return out, nil
 }
+
+// Resources reports a default NAT network, an isolated one, and two storage pools whose
+// allocation follows the number of VMs.
+func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	const gib = 1 << 30
+	used := uint64(len(h.vms)) * 20 * gib
+	capacity := uint64(500 * gib)
+	return &agentv1.HostResources{
+		Networks: []*agentv1.HostResources_Network{
+			{
+				Name: "default", Uuid: h.cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
+				Bridge: "virbr0", ForwardMode: "nat", Address: "192.168.122.1/24", Dhcp: true,
+			},
+			{Name: "isolated", Uuid: h.cfg.HostUUID + "-net-isolated", Persistent: true, Bridge: "virbr1", Address: "10.10.0.1/24"},
+		},
+		Pools: []*agentv1.HostResources_StoragePool{
+			{
+				Name: "default", Uuid: h.cfg.HostUUID + "-pool-default", Active: true, Persistent: true, Autostart: true,
+				Type: "dir", Path: "/var/lib/libvirt/images", CapacityBytes: capacity, AllocationBytes: used,
+				AvailableBytes: capacity - used, VolumeCount: uint32(len(h.vms)),
+			},
+			{Name: "iso", Uuid: h.cfg.HostUUID + "-pool-iso", Persistent: true, Type: "dir", Path: "/isos"},
+		},
+	}, nil
+}
