@@ -47,6 +47,11 @@ type Conn interface {
 	// ListNetworks and ListStoragePools describe the virtual networks and storage pools.
 	ListNetworks() ([]NetworkInfo, error)
 	ListStoragePools() ([]PoolInfo, error)
+	// DefineNetwork defines a persistent virtual network from XML.
+	DefineNetwork(xml string) (Network, error)
+	// LookupNetwork finds a virtual network by name. A missing one gives an error
+	// for which IsNoNetwork is true.
+	LookupNetwork(name string) (Network, error)
 	// DefineDomain defines a persistent domain from XML.
 	DefineDomain(xml string) (Domain, error)
 	// CreateVolume makes a volume in a storage pool and returns its path.

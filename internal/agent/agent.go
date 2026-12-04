@@ -335,6 +335,8 @@ func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, o
 	switch {
 	case outcome.Refresh:
 		return a.announce(ctx, out)
+	case outcome.Resources:
+		return a.reportResources(ctx, out)
 	case outcome.ChangedVM != "":
 		return a.reportVM(ctx, out, outcome.ChangedVM)
 	}
@@ -354,4 +356,19 @@ func (a *Agent) reportVM(ctx context.Context, out *sender, uuid string) error {
 		return err
 	}
 	return out.send(ev)
+}
+
+// reportResources sends the networks and pools again after a command changed them.
+// Not being able to read them is logged; only a lost stream is an error.
+func (a *Agent) reportResources(ctx context.Context, out *sender) error {
+	err := a.sendResources(ctx, out)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errSend):
+		return err
+	default:
+		a.opts.Logger.Warn("cannot read resources after command", zap.Error(err))
+		return nil
+	}
 }

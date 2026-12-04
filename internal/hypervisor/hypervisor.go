@@ -70,6 +70,12 @@ type Hypervisor interface {
 	Usage(ctx context.Context) ([]*agentv1.VmUsage_Sample, error)
 	// Resources lists the virtual networks and storage pools of the connection.
 	Resources(ctx context.Context) (*agentv1.HostResources, error)
+	// CreateNetwork defines a virtual network (see package domainxml) and starts it
+	// when asked. Invalid requests fail with an error wrapping domainxml.ErrInvalidSpec.
+	CreateNetwork(ctx context.Context, cmd *agentv1.CreateNetworkCommand) error
+	// NetworkAction starts, stops or deletes a virtual network, or sets its autostart.
+	// ErrNotFound for an unknown network; ErrInvalidState for deleting an active one.
+	NetworkAction(ctx context.Context, name string, action agentv1.NetworkActionCommand_Action) error
 	// DefineVM defines a persistent VM from raw domain XML, which is passed to
 	// libvirt untouched, and starts it when start is set. When the VM was defined
 	// but could not be started the VMRef is still returned, with the error.
@@ -121,4 +127,11 @@ func (Unsupported) CreateVM(context.Context, *agentv1.VmSpec, bool) (VMRef, erro
 }
 func (Unsupported) SerialConsole(context.Context, string) (io.ReadWriteCloser, error) {
 	return nil, ErrUnsupported
+}
+
+func (Unsupported) CreateNetwork(context.Context, *agentv1.CreateNetworkCommand) error {
+	return ErrUnsupported
+}
+func (Unsupported) NetworkAction(context.Context, string, agentv1.NetworkActionCommand_Action) error {
+	return ErrUnsupported
 }

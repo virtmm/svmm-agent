@@ -28,6 +28,8 @@ type Outcome struct {
 	ChangedVM string
 	// Console, when set, is a console tunnel to open once the result is sent.
 	Console *Console
+	// Resources asks for a fresh report of the networks and storage pools.
+	Resources bool
 	// Refresh asks for a full report (registration, all VMs, sync marker).
 	Refresh bool
 }
@@ -63,7 +65,7 @@ func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	switch ev.GetType() {
 	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
 		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole,
-		events.TypeDefineVM, events.TypeCreateVM:
+		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction:
 		return true
 	}
 	return false
@@ -95,6 +97,10 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.ChangedVM = h.defineVM(ctx, ev)
 	case events.TypeCreateVM:
 		out.Result, out.ChangedVM = h.createVM(ctx, ev)
+	case events.TypeCreateNetwork:
+		out.Result, out.Resources = h.createNetwork(ctx, ev)
+	case events.TypeNetworkAction:
+		out.Result, out.Resources = h.networkAction(ctx, ev)
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:
@@ -268,4 +274,30 @@ func created(ref hypervisor.VMRef, err error) (*agentv1.CommandResult, string) {
 		res.Data = map[string]string{"vm_uuid": ref.UUID, "name": ref.Name}
 	}
 	return res, ref.UUID
+}
+
+// createNetwork defines a virtual network. The second result says the resources
+// changed and should be reported again.
+func (h *Handler) createNetwork(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
+	cmd, err := events.ParseCreateNetwork(ev)
+	if err != nil || cmd.GetName() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "create_network needs a name"), false
+	}
+	if err := h.hv.CreateNetwork(ctx, cmd); err != nil {
+		// A network that was defined but did not start exists: report it anyway.
+		return fromError(err), !errors.Is(err, domainxml.ErrInvalidSpec)
+	}
+	return success(), true
+}
+
+// networkAction acts on an existing virtual network.
+func (h *Handler) networkAction(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
+	cmd, err := events.ParseNetworkAction(ev)
+	if err != nil || cmd.GetName() == "" || cmd.GetAction() == agentv1.NetworkActionCommand_ACTION_UNSPECIFIED {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "network_action needs a name and an action"), false
+	}
+	if err := h.hv.NetworkAction(ctx, cmd.GetName(), cmd.GetAction()); err != nil {
+		return fromError(err), false
+	}
+	return success(), true
 }

@@ -57,7 +57,7 @@ internal/agent/        stream session, heartbeats, reconnect
 
 The server sends commands on the same stream; the agent answers each with exactly one
 `command.result` carrying the command's id. Implemented: `ping`, `start_vm`, `stop_vm`,
-`reboot_vm`, `pause_vm`, `resume_vm`, `open_console`, `define_vm`, `create_vm` and `full_refresh` (message definitions in `svmm-proto`).
+`reboot_vm`, `pause_vm`, `resume_vm`, `open_console`, `define_vm`, `create_vm`, `create_network`, `network_action` and `full_refresh` (message definitions in `svmm-proto`).
 `open_console` (VNC, system connections only) answers first, then opens a `ConsoleTunnel` stream
 and relays to the VM's VNC unix socket or loopback port; the fake agent takes `-vnc-addr` for this.
 A state the command does not allow (rebooting a VM that is shut off) fails with `INVALID_STATE`;

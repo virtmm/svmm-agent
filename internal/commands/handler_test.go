@@ -402,3 +402,88 @@ func TestDefineAndCreateFailures(t *testing.T) {
 		t.Fatalf("partial: %+v", out)
 	}
 }
+
+func (m *mock) CreateNetwork(_ context.Context, cmd *agentv1.CreateNetworkCommand) error {
+	m.calls = append(m.calls, "net:"+cmd.GetName())
+	return m.err
+}
+
+func (m *mock) NetworkAction(_ context.Context, name string, a agentv1.NetworkActionCommand_Action) error {
+	m.calls = append(m.calls, "netact:"+name+":"+a.String())
+	return m.err
+}
+
+func TestCreateNetworkCommand(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+
+	ev, _ := events.NewCreateNetwork(&agentv1.CreateNetworkCommand{Name: "lab"}, now)
+	if !commands.IsCommand(ev) {
+		t.Fatal("create_network is not a command")
+	}
+	out := h.Handle(context.Background(), ev)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || !out.Resources || out.ChangedVM != "" {
+		t.Fatalf("out = %+v", out)
+	}
+
+	noName, _ := events.NewCreateNetwork(&agentv1.CreateNetworkCommand{}, now)
+	out = h.Handle(context.Background(), noName)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.Resources {
+		t.Fatalf("no name: %+v", out)
+	}
+
+	// An invalid request changes nothing; any other failure may have left a network behind.
+	m.err = domainxml.ErrInvalidSpec
+	out = h.Handle(context.Background(), ev)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.Resources {
+		t.Fatalf("invalid: %+v", out)
+	}
+	m.err = errors.New("address in use")
+	out = h.Handle(context.Background(), ev)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_HYPERVISOR_ERROR || !out.Resources {
+		t.Fatalf("start failure: %+v", out)
+	}
+}
+
+func TestNetworkActionCommand(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+
+	ev, _ := events.NewNetworkAction("lab", agentv1.NetworkActionCommand_ACTION_DELETE, now)
+	if !commands.IsCommand(ev) {
+		t.Fatal("network_action is not a command")
+	}
+	out := h.Handle(context.Background(), ev)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || !out.Resources ||
+		len(m.calls) != 1 || m.calls[0] != "netact:lab:ACTION_DELETE" {
+		t.Fatalf("out = %+v calls = %v", out, m.calls)
+	}
+
+	for name, bad := range map[string]struct {
+		n string
+		a agentv1.NetworkActionCommand_Action
+	}{
+		"no name":   {"", agentv1.NetworkActionCommand_ACTION_START},
+		"no action": {"lab", agentv1.NetworkActionCommand_ACTION_UNSPECIFIED},
+	} {
+		ev, _ := events.NewNetworkAction(bad.n, bad.a, now)
+		out := h.Handle(context.Background(), ev)
+		if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.Resources {
+			t.Fatalf("%s: %+v", name, out)
+		}
+	}
+
+	m.err = hypervisor.ErrInvalidState
+	ev2, _ := events.NewNetworkAction("lab", agentv1.NetworkActionCommand_ACTION_DELETE, now)
+	out = h.Handle(context.Background(), ev2)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_STATE || out.Resources {
+		t.Fatalf("active network: %+v", out)
+	}
+	m.err = hypervisor.ErrNotFound
+	out = h.Handle(context.Background(), ev2)
+	if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND {
+		t.Fatalf("unknown network: %+v", out)
+	}
+}

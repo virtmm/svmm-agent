@@ -43,6 +43,8 @@ type Hypervisor struct {
 	order []string
 	seq   int
 	usage map[string]*usageState
+	// nets are the virtual networks, in the order they were made.
+	nets []*agentv1.HostResources_Network
 }
 
 var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
@@ -50,6 +52,13 @@ var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
 // New creates the fake machine: every third VM starts shut off, the rest run.
 func New(cfg Config) *Hypervisor {
 	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}}
+	h.nets = []*agentv1.HostResources_Network{
+		{
+			Name: "default", Uuid: cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
+			Bridge: "virbr0", ForwardMode: "nat", Address: "192.168.122.1/24", Dhcp: true,
+		},
+		{Name: "isolated", Uuid: cfg.HostUUID + "-net-isolated", Persistent: true, Bridge: "virbr1", Address: "10.10.0.1/24"},
+	}
 	now := time.Now()
 	for i := 0; i < cfg.VMs; i++ {
 		vm := h.newVM(i, now)
@@ -402,13 +411,7 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 	used := uint64(len(h.vms)) * 20 * gib
 	capacity := uint64(500 * gib)
 	return &agentv1.HostResources{
-		Networks: []*agentv1.HostResources_Network{
-			{
-				Name: "default", Uuid: h.cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
-				Bridge: "virbr0", ForwardMode: "nat", Address: "192.168.122.1/24", Dhcp: true,
-			},
-			{Name: "isolated", Uuid: h.cfg.HostUUID + "-net-isolated", Persistent: true, Bridge: "virbr1", Address: "10.10.0.1/24"},
-		},
+		Networks: h.networkList(),
 		Pools: []*agentv1.HostResources_StoragePool{
 			{
 				Name: "default", Uuid: h.cfg.HostUUID + "-pool-default", Active: true, Persistent: true, Autostart: true,
@@ -418,4 +421,78 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 			{Name: "iso", Uuid: h.cfg.HostUUID + "-pool-iso", Persistent: true, Type: "dir", Path: "/isos"},
 		},
 	}, nil
+}
+
+// networkList copies the networks, so a report never shares memory with later changes.
+func (h *Hypervisor) networkList() []*agentv1.HostResources_Network {
+	out := make([]*agentv1.HostResources_Network, 0, len(h.nets))
+	for _, n := range h.nets {
+		out = append(out, proto.Clone(n).(*agentv1.HostResources_Network))
+	}
+	return out
+}
+
+func (h *Hypervisor) network(name string) (int, *agentv1.HostResources_Network) {
+	for i, n := range h.nets {
+		if n.GetName() == name {
+			return i, n
+		}
+	}
+	return -1, nil
+}
+
+// CreateNetwork checks the request like the real agent and adds the network.
+func (h *Hypervisor) CreateNetwork(_ context.Context, cmd *agentv1.CreateNetworkCommand) error {
+	if _, err := domainxml.BuildNetwork(cmd); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, n := h.network(cmd.GetName()); n != nil {
+		return fmt.Errorf("%w: a network named %q exists", domainxml.ErrInvalidSpec, cmd.GetName())
+	}
+	n := &agentv1.HostResources_Network{
+		Name: cmd.GetName(), Uuid: fmt.Sprintf("%s-net-%s", h.cfg.HostUUID, cmd.GetName()),
+		Active: cmd.GetStart(), Persistent: true, Autostart: cmd.GetAutostart(),
+		Bridge: cmd.GetBridge(), Address: cmd.GetAddress(), Dhcp: cmd.GetDhcp(),
+	}
+	switch cmd.GetMode() {
+	case agentv1.CreateNetworkCommand_MODE_NAT:
+		n.ForwardMode = "nat"
+	case agentv1.CreateNetworkCommand_MODE_BRIDGE:
+		n.ForwardMode = "bridge"
+	}
+	if n.Bridge == "" {
+		n.Bridge = fmt.Sprintf("virbr%d", len(h.nets))
+	}
+	h.nets = append(h.nets, n)
+	return nil
+}
+
+// NetworkAction acts on a fake network like libvirt would.
+func (h *Hypervisor) NetworkAction(_ context.Context, name string, action agentv1.NetworkActionCommand_Action) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	i, n := h.network(name)
+	if n == nil {
+		return hypervisor.ErrNotFound
+	}
+	switch action {
+	case agentv1.NetworkActionCommand_ACTION_START:
+		n.Active = true
+	case agentv1.NetworkActionCommand_ACTION_STOP:
+		n.Active = false
+	case agentv1.NetworkActionCommand_ACTION_DELETE:
+		if n.GetActive() {
+			return hypervisor.ErrInvalidState
+		}
+		h.nets = append(h.nets[:i], h.nets[i+1:]...)
+	case agentv1.NetworkActionCommand_ACTION_AUTOSTART_ON:
+		n.Autostart = true
+	case agentv1.NetworkActionCommand_ACTION_AUTOSTART_OFF:
+		n.Autostart = false
+	default:
+		return hypervisor.ErrUnsupported
+	}
+	return nil
 }

@@ -297,3 +297,28 @@ func (c *realConn) ListStoragePools() ([]PoolInfo, error) {
 	}
 	return out, nil
 }
+
+type realNetwork struct{ *lv.Network }
+
+func (n *realNetwork) Active() (bool, error)      { return n.IsActive() }
+func (n *realNetwork) Start() error               { return n.Create() }
+func (n *realNetwork) Stop() error                { return n.Destroy() }
+func (n *realNetwork) Delete() error              { return n.Undefine() }
+func (n *realNetwork) SetAutostart(on bool) error { return n.Network.SetAutostart(on) }
+func (n *realNetwork) Free() error                { return n.Network.Free() }
+
+func (c *realConn) DefineNetwork(xml string) (Network, error) {
+	n, err := c.NetworkDefineXML(xml)
+	if err != nil {
+		return nil, err
+	}
+	return &realNetwork{n}, nil
+}
+
+func (c *realConn) LookupNetwork(name string) (Network, error) {
+	n, err := c.LookupNetworkByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return &realNetwork{n}, nil
+}

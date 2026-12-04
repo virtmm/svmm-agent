@@ -472,3 +472,55 @@ func TestOpenSerialConsoleRelaysThroughTheTunnel(t *testing.T) {
 		t.Fatalf("banner = %q", got.String())
 	}
 }
+
+func TestNetworkCommandsReportTheResourcesAgain(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1})
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 1)
+	nextEvent(t, srv.got) // heartbeat
+
+	names := func() map[string]*agentv1.HostResources_Network {
+		res, err := events.ParseHostResources(nextEvent(t, srv.got))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]*agentv1.HostResources_Network{}
+		for _, n := range res.GetNetworks() {
+			out[n.GetName()] = n
+		}
+		return out
+	}
+
+	create, _ := events.NewCreateNetwork(&agentv1.CreateNetworkCommand{
+		Name: "lab", Mode: agentv1.CreateNetworkCommand_MODE_NAT, Address: "192.168.150.1/24", Dhcp: true, Start: true,
+	}, time.Now())
+	srv.cmds <- create
+	if res := nextResult(t, srv.got, create.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("create = %v", res)
+	}
+	if n := names()["lab"]; n == nil || !n.GetActive() || !n.GetDhcp() {
+		t.Fatalf("lab = %v", n)
+	}
+
+	// An active network is not deleted, and nothing is reported for the refusal.
+	del, _ := events.NewNetworkAction("lab", agentv1.NetworkActionCommand_ACTION_DELETE, time.Now())
+	srv.cmds <- del
+	if res := nextResult(t, srv.got, del.GetId()); res.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_STATE {
+		t.Fatalf("delete active = %v", res)
+	}
+
+	stop, _ := events.NewNetworkAction("lab", agentv1.NetworkActionCommand_ACTION_STOP, time.Now())
+	srv.cmds <- stop
+	nextResult(t, srv.got, stop.GetId())
+	if n := names()["lab"]; n == nil || n.GetActive() {
+		t.Fatalf("lab after stop = %v", n)
+	}
+
+	del2, _ := events.NewNetworkAction("lab", agentv1.NetworkActionCommand_ACTION_DELETE, time.Now())
+	srv.cmds <- del2
+	nextResult(t, srv.got, del2.GetId())
+	if _, ok := names()["lab"]; ok {
+		t.Fatal("lab still listed after delete")
+	}
+}

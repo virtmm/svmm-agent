@@ -58,6 +58,8 @@ type fakeConn struct {
 	defined, volumes, deleted []string
 	defineErr, volumeErr      error
 	createErr                 error
+
+	nets map[string]*fakeNet
 }
 
 const caps = `<capabilities><host><uuid>host-1</uuid></host>
