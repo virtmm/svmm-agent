@@ -31,20 +31,20 @@ type PoolInfo struct {
 }
 
 // Resources lists the virtual networks and storage pools of the connection.
-// Details that cannot be read (a definition that does not parse) are left empty
-// rather than failing the whole report.
+//
+// Each list is independent: a connection without a storage driver still reports its
+// networks, and the other way round, so one missing driver does not hide everything.
+// It fails only when neither list can be read, with both reasons in the error. Details
+// that cannot be read (a definition that does not parse) are left empty.
 func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) {
 	c, err := h.connection()
 	if err != nil {
 		return nil, err
 	}
-	nets, err := c.ListNetworks()
-	if err != nil {
-		return nil, fmt.Errorf("list networks: %w", err)
-	}
-	pools, err := c.ListStoragePools()
-	if err != nil {
-		return nil, fmt.Errorf("list storage pools: %w", err)
+	nets, netErr := c.ListNetworks()
+	pools, poolErr := c.ListStoragePools()
+	if netErr != nil && poolErr != nil {
+		return nil, fmt.Errorf("list networks: %v; list storage pools: %v", netErr, poolErr)
 	}
 	out := &agentv1.HostResources{}
 	for _, n := range nets {

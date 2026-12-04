@@ -3,6 +3,7 @@ package libvirt_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/virtmm/svmm-agent/internal/libvirt"
@@ -93,9 +94,22 @@ func TestResourcesNetworksAndPools(t *testing.T) {
 }
 
 func TestResourcesFailures(t *testing.T) {
-	for name, c := range map[string]resConn{"networks": {failNet: true}, "pools": {failPool: true}} {
-		if _, err := hvRes(c).Resources(context.Background()); err == nil {
-			t.Errorf("%s: error swallowed", name)
-		}
+	// One list that cannot be read does not hide the other.
+	nets := []libvirt.NetworkInfo{{Name: "default", Active: true, XML: netXML}}
+	pools := []libvirt.PoolInfo{{Name: "images", Active: true}}
+
+	res, err := hvRes(resConn{failPool: true, nets: nets, pools: pools}).Resources(context.Background())
+	if err != nil || len(res.GetNetworks()) != 1 || len(res.GetPools()) != 0 {
+		t.Fatalf("no storage driver: %v %v", res, err)
+	}
+	res, err = hvRes(resConn{failNet: true, nets: nets, pools: pools}).Resources(context.Background())
+	if err != nil || len(res.GetNetworks()) != 0 || len(res.GetPools()) != 1 {
+		t.Fatalf("no network driver: %v %v", res, err)
+	}
+
+	// Both unreadable is an error, and it says why for each.
+	_, err = hvRes(resConn{failNet: true, failPool: true}).Resources(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no network driver") || !strings.Contains(err.Error(), "no storage driver") {
+		t.Fatalf("both failing: %v", err)
 	}
 }

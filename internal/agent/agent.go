@@ -168,17 +168,27 @@ const DefaultResourcesInterval = time.Minute
 
 // every runs send now and then every interval, until ctx ends or the stream fails.
 // A hypervisor that cannot do it ends the loop at once; any other error (libvirt
-// restarting, say) is logged and retried on the next tick.
+// restarting, say) is retried on the next tick. It is logged as a warning when it first
+// happens and each time the reason changes, not on every tick, and the recovery is logged
+// too: without that, a host that never reports shows nothing, here or on the server.
 func (a *Agent) every(ctx context.Context, interval time.Duration, what string, out *sender, send func(context.Context, *sender) error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	failing := ""
 	for {
 		switch err := send(ctx, out); {
 		case err == nil:
+			if failing != "" {
+				a.opts.Logger.Info(what + " collected again")
+				failing = ""
+			}
 		case errors.Is(err, hypervisor.ErrUnsupported), errors.Is(err, errSend):
 			return
 		default:
-			a.opts.Logger.Debug(what+" not collected", zap.Error(err))
+			if err.Error() != failing {
+				a.opts.Logger.Warn(what+" not collected, will retry", zap.Error(err))
+				failing = err.Error()
+			}
 		}
 		select {
 		case <-ctx.Done():

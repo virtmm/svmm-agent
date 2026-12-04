@@ -13,6 +13,8 @@ import (
 	"github.com/virtmm/svmm-proto/events"
 	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // nextUsage skips other events until a usage report arrives.
@@ -123,5 +125,50 @@ func TestReportsHostResources(t *testing.T) {
 			}
 			break
 		}
+	}
+}
+
+// flakyResources fails its first calls, then works like the fake machine.
+type flakyResources struct {
+	*fake.Hypervisor
+	calls atomic.Int32
+	fail  int32
+}
+
+func (f *flakyResources) Resources(ctx context.Context) (*agentv1.HostResources, error) {
+	if f.calls.Add(1) <= f.fail {
+		return nil, errors.New("no storage driver")
+	}
+	return f.Hypervisor.Resources(ctx)
+}
+
+// A report that cannot be collected is said once, not on every tick, and so is the recovery.
+func TestFailedReportIsWarnedOnceAndRecoveryLogged(t *testing.T) {
+	srv := &fakeServer{got: make(chan *cloudeventsv1.CloudEvent, 256)}
+	hv := &flakyResources{
+		Hypervisor: fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1}),
+		fail:       4,
+	}
+	core, logs := observer.New(zap.InfoLevel)
+	a := agent.New(start(t, srv), agent.Options{
+		AgentID: "a1", HeartbeatInterval: time.Hour, ResourcesInterval: 10 * time.Millisecond,
+		Hypervisor: hv, Logger: zap.New(core),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	// The fifth attempt works, so a report arrives.
+	for {
+		if next(t, srv.got).GetType() == events.TypeHostResources {
+			break
+		}
+	}
+	cancel()
+
+	warned := logs.FilterMessageSnippet("not collected").Len()
+	recovered := logs.FilterMessageSnippet("collected again").Len()
+	if warned != 1 || recovered != 1 {
+		t.Fatalf("warnings = %d, recoveries = %d, want 1 and 1 (4 failures in a row)", warned, recovered)
 	}
 }
