@@ -3,6 +3,7 @@ package libvirt_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/virtmm/svmm-agent/internal/libvirt"
@@ -67,14 +68,27 @@ func TestRegistrationReportsDomainCapabilities(t *testing.T) {
 }
 
 func TestDomainCapabilitiesAreBestEffort(t *testing.T) {
-	for name, c := range map[string]capsConn{
-		"libvirt fails": {err: errors.New("boom")},
-		"bad xml":       {domcaps: "<nope"},
+	for name, tc := range map[string]struct {
+		conn capsConn
+		why  string
+	}{
+		"libvirt fails": {capsConn{err: errors.New("boom")}, "boom"},
+		"bad xml":       {capsConn{domcaps: "<nope"}, "could not be read"},
 	} {
-		reg, err := hvWith(c).Registration(context.Background())
-		if err != nil || reg.GetCapabilities().GetDomain() != nil {
-			t.Errorf("%s: err=%v domain=%v", name, err, reg.GetCapabilities().GetDomain())
+		reg, err := hvWith(tc.conn).Registration(context.Background())
+		caps := reg.GetCapabilities()
+		if err != nil || caps.GetDomain() != nil {
+			t.Errorf("%s: err=%v domain=%v", name, err, caps.GetDomain())
 		}
+		// The reason travels with the registration, in libvirt's words.
+		if !strings.Contains(caps.GetDomainError(), tc.why) || !strings.Contains(caps.GetDomainError(), "x86_64") {
+			t.Errorf("%s: domain error = %q", name, caps.GetDomainError())
+		}
+	}
+
+	reg, err := hvWith(capsConn{domcaps: domcapsXML}).Registration(context.Background())
+	if err != nil || reg.GetCapabilities().GetDomainError() != "" {
+		t.Errorf("a host that answers has no domain error: %v %q", err, reg.GetCapabilities().GetDomainError())
 	}
 }
 

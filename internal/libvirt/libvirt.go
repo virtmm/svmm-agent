@@ -223,11 +223,7 @@ func (h *Hypervisor) capabilities(c Conn, caps string) *agentv1.HostCapabilities
 		out.MaxVcpus = uint32(n)
 	}
 	out.HardwareVirtualization, out.GuestArchitectures = guests(caps)
-	if arch := hostFor(caps).Arch; arch != "" {
-		if dc, err := c.DomainCapabilities(arch); err == nil {
-			out.Domain, _ = domainCapabilities(dc, caps, arch)
-		}
-	}
+	out.Domain, out.DomainError = guestCapabilities(c, caps)
 	for _, tool := range tools {
 		if _, err := h.findTool(tool); err == nil {
 			out.AvailableTools = append(out.AvailableTools, tool)

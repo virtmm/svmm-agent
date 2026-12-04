@@ -2,6 +2,7 @@ package libvirt
 
 import (
 	"encoding/xml"
+	"fmt"
 	"slices"
 
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
@@ -108,4 +109,23 @@ func snapshotFeatures(caps, arch string) (disk, external bool) {
 		}
 	}
 	return disk, external
+}
+
+// guestCapabilities asks libvirt what a guest of the host's own architecture can use.
+// When it cannot, the second result says why (libvirt's own words), so that the server
+// can show the reason instead of guessing; exactly one of the two is set.
+func guestCapabilities(c Conn, caps string) (*agentv1.DomainCapabilities, string) {
+	arch := hostFor(caps).Arch
+	if arch == "" {
+		return nil, "the host architecture is not in libvirt's capabilities"
+	}
+	dc, err := c.DomainCapabilities(arch)
+	if err != nil {
+		return nil, fmt.Sprintf("libvirt could not describe %s guests: %v", arch, err)
+	}
+	out, err := domainCapabilities(dc, caps, arch)
+	if err != nil {
+		return nil, fmt.Sprintf("libvirt's answer for %s guests could not be read: %v", arch, err)
+	}
+	return out, ""
 }
