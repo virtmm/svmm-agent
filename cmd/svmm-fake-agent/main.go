@@ -68,6 +68,7 @@ func run() error {
 		HeartbeatInterval: *interval,
 		UsageInterval:     agent.DefaultUsageInterval,
 		ResourcesInterval: agent.DefaultResourcesInterval,
+		AddressesInterval: agent.DefaultAddressesInterval,
 		Hypervisor: fake.New(fake.Config{
 			AgentID: *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
 			Session: *session, User: *user, VMs: *vms,

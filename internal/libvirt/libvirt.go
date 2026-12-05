@@ -48,6 +48,8 @@ type Conn interface {
 	// ListNetworks and ListStoragePools describe the virtual networks and storage pools.
 	ListNetworks() ([]NetworkInfo, error)
 	ListStoragePools() ([]PoolInfo, error)
+	// ListNodeDevices gives the XML description of every PCI device of the host.
+	ListNodeDevices() ([]string, error)
 	// DefineNetwork defines a persistent virtual network from XML.
 	DefineNetwork(xml string) (Network, error)
 	// LookupNetwork finds a virtual network by name. A missing one gives an error
@@ -97,6 +99,9 @@ type Domain interface {
 	Reboot() error
 	Suspend() error
 	Resume() error
+	// InterfaceAddresses asks one source ("agent", "lease" or "arp") for the addresses of the VM's
+	// interfaces. A source that cannot answer (no guest agent, no lease) is an error.
+	InterfaceAddresses(source string) ([]GuestInterface, error)
 	// OpenConsole opens the first pty console as a byte stream.
 	OpenConsole() (io.ReadWriteCloser, error)
 	Free() error

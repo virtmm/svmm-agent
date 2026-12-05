@@ -47,6 +47,15 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 		return nil, fmt.Errorf("list networks: %v; list storage pools: %v", netErr, poolErr)
 	}
 	out := &agentv1.HostResources{}
+	out.Interfaces = hostInterfaces(sysClassNet, interfaceAddrs)
+	// Best effort: a host without the node device driver still reports the rest.
+	if descrs, err := c.ListNodeDevices(); err == nil {
+		for _, x := range descrs {
+			if d, ok := nodeDevice(x); ok {
+				out.Devices = append(out.Devices, d)
+			}
+		}
+	}
 	for _, n := range nets {
 		out.Networks = append(out.Networks, network(n))
 	}

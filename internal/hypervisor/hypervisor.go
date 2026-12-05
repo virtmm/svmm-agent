@@ -70,6 +70,8 @@ type Hypervisor interface {
 	Usage(ctx context.Context) ([]*agentv1.VmUsage_Sample, error)
 	// Resources lists the virtual networks and storage pools of the connection.
 	Resources(ctx context.Context) (*agentv1.HostResources, error)
+	// Addresses finds the IP addresses of the running VMs (guest agent, DHCP lease, ARP).
+	Addresses(ctx context.Context) (*agentv1.VmAddresses, error)
 	// CreateNetwork defines a virtual network (see package domainxml) and starts it
 	// when asked. Invalid requests fail with an error wrapping domainxml.ErrInvalidSpec.
 	CreateNetwork(ctx context.Context, cmd *agentv1.CreateNetworkCommand) error
@@ -151,6 +153,9 @@ func (Unsupported) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
 	return nil, ErrUnsupported
 }
 func (Unsupported) Resources(context.Context) (*agentv1.HostResources, error) {
+	return nil, ErrUnsupported
+}
+func (Unsupported) Addresses(context.Context) (*agentv1.VmAddresses, error) {
 	return nil, ErrUnsupported
 }
 func (Unsupported) Volumes(context.Context, string) (*agentv1.PoolVolumes, error) {

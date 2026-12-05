@@ -452,3 +452,45 @@ func (c *realConn) LookupPool(name string) (StoragePool, error) {
 	}
 	return &realPool{p}, nil
 }
+
+func (c *realConn) ListNodeDevices() ([]string, error) {
+	devs, err := c.ListAllNodeDevices(lv.CONNECT_LIST_NODE_DEVICES_CAP_PCI_DEV)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(devs))
+	for i := range devs {
+		if x, err := devs[i].GetXMLDesc(0); err == nil {
+			out = append(out, x)
+		}
+		_ = devs[i].Free()
+	}
+	return out, nil
+}
+
+func (d *realDomain) InterfaceAddresses(source string) ([]GuestInterface, error) {
+	var src lv.DomainInterfaceAddressesSource
+	switch source {
+	case SourceAgent:
+		src = lv.DOMAIN_INTERFACE_ADDRESSES_SRC_AGENT
+	case SourceLease:
+		src = lv.DOMAIN_INTERFACE_ADDRESSES_SRC_LEASE
+	case SourceARP:
+		src = lv.DOMAIN_INTERFACE_ADDRESSES_SRC_ARP
+	default:
+		return nil, fmt.Errorf("unknown address source %q", source)
+	}
+	ifs, err := d.ListAllInterfaceAddresses(src)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]GuestInterface, 0, len(ifs))
+	for _, i := range ifs {
+		gi := GuestInterface{Name: i.Name, MAC: i.Hwaddr}
+		for _, a := range i.Addrs {
+			gi.Addrs = append(gi.Addrs, GuestAddress{IP: a.Addr, Prefix: uint32(a.Prefix), IPv6: a.Type == lv.IP_ADDR_TYPE_IPV6})
+		}
+		out = append(out, gi)
+	}
+	return out, nil
+}

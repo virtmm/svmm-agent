@@ -21,6 +21,9 @@ type fakeDomain struct {
 	undefined  *int
 	conn       *fakeConn
 	state      lv.DomainState
+	// guestAddrs is what each address source (agent, lease, arp) answers; a source without an
+	// entry fails, like a VM with no guest agent.
+	guestAddrs map[string][]libvirt.GuestInterface
 	created    *int
 	shutdown   *int
 	destroyed  *int
@@ -85,8 +88,16 @@ func (d fakeDomain) Suspend() error  { *d.suspended++; return nil }
 func (d fakeDomain) Resume() error   { *d.resumed++; return nil }
 func (d fakeDomain) Free() error     { return nil }
 
+func (d fakeDomain) InterfaceAddresses(source string) ([]libvirt.GuestInterface, error) {
+	if a, ok := d.guestAddrs[source]; ok {
+		return a, nil
+	}
+	return nil, errors.New("source " + source + " unavailable")
+}
+
 type fakeConn struct {
 	dom                      fakeDomain
+	nodeDevs                 []string
 	created, shutdown, destr int
 	rebooted, suspended      int
 	resumed                  int
@@ -124,6 +135,7 @@ func (c *fakeConn) DomainCapabilities(string, string) (string, error) {
 	return "", errors.New("no domain capabilities")
 }
 func (c *fakeConn) DomainStats() ([]libvirt.DomainStat, error)    { return nil, nil }
+func (c *fakeConn) ListNodeDevices() ([]string, error)            { return c.nodeDevs, nil }
 func (c *fakeConn) ListNetworks() ([]libvirt.NetworkInfo, error)  { return nil, nil }
 func (c *fakeConn) ListStoragePools() ([]libvirt.PoolInfo, error) { return nil, nil }
 func (c *fakeConn) GetLibVersion() (uint32, error)                { return 10010002, nil }

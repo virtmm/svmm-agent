@@ -172,3 +172,35 @@ func TestFailedReportIsWarnedOnceAndRecoveryLogged(t *testing.T) {
 		t.Fatalf("warnings = %d, recoveries = %d, want 1 and 1 (4 failures in a row)", warned, recovered)
 	}
 }
+
+func TestReportsVMAddressesAndHostDevices(t *testing.T) {
+	srv := &fakeServer{got: make(chan *cloudeventsv1.CloudEvent, 256)}
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 3})
+	a := agent.New(start(t, srv), agent.Options{
+		AgentID: "a1", HeartbeatInterval: time.Hour, ResourcesInterval: 20 * time.Millisecond,
+		AddressesInterval: 20 * time.Millisecond, Hypervisor: hv,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+
+	var sawAddresses, sawDevices bool
+	for !(sawAddresses && sawDevices) {
+		ev := next(t, srv.got)
+		switch ev.GetType() {
+		case events.TypeVMAddresses:
+			res, err := events.ParseVMAddresses(ev)
+			// Two of the three made-up VMs run; each has one interface with one address.
+			if err != nil || len(res.GetVms()) != 2 || len(res.GetVms()[0].GetInterfaces()[0].GetAddresses()) != 1 {
+				t.Fatalf("res=%v err=%v", res, err)
+			}
+			sawAddresses = true
+		case events.TypeHostResources:
+			res, err := events.ParseHostResources(ev)
+			if err != nil || len(res.GetDevices()) == 0 || len(res.GetInterfaces()) == 0 {
+				t.Fatalf("res=%v err=%v", res, err)
+			}
+			sawDevices = true
+		}
+	}
+}

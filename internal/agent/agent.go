@@ -37,6 +37,8 @@ type Options struct {
 	// ResourcesInterval is the time between reports of virtual networks and storage
 	// pools. Zero disables them.
 	ResourcesInterval time.Duration
+	// AddressesInterval is the time between reports of the VMs' IP addresses. 0 turns them off.
+	AddressesInterval time.Duration
 	// ReconnectMin and ReconnectMax bound the exponential backoff between
 	// connection attempts. Zero values use 1s and 30s.
 	ReconnectMin time.Duration
@@ -144,6 +146,9 @@ func (a *Agent) session(ctx context.Context) error {
 	if a.opts.ResourcesInterval > 0 {
 		go a.every(ctx, a.opts.ResourcesInterval, "host resources", out, a.sendResources)
 	}
+	if a.opts.AddressesInterval > 0 {
+		go a.every(ctx, a.opts.AddressesInterval, "vm addresses", out, a.sendAddresses)
+	}
 	recvErr := make(chan error, 1)
 	go func() { recvErr <- a.receive(ctx, st, out) }()
 
@@ -167,6 +172,9 @@ func (a *Agent) session(ctx context.Context) error {
 
 // DefaultUsageInterval is how often usage is reported unless configured otherwise.
 const DefaultUsageInterval = 10 * time.Second
+
+// DefaultAddressesInterval is how often the IP addresses of the VMs are reported.
+const DefaultAddressesInterval = 30 * time.Second
 
 // DefaultResourcesInterval is how often networks and storage pools are reported.
 const DefaultResourcesInterval = time.Minute
@@ -227,6 +235,21 @@ func (a *Agent) sendResources(ctx context.Context, out *sender) error {
 		return err
 	}
 	ev, err := events.NewHostResources(a.Source(), res, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := out.send(ev); err != nil {
+		return fmt.Errorf("%w: %v", errSend, err)
+	}
+	return nil
+}
+
+func (a *Agent) sendAddresses(ctx context.Context, out *sender) error {
+	res, err := a.hypervis.Addresses(ctx)
+	if err != nil {
+		return err
+	}
+	ev, err := events.NewVMAddresses(a.Source(), res, time.Now())
 	if err != nil {
 		return err
 	}

@@ -93,9 +93,9 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
   <vcpu>%d</vcpu>
   <os><type arch="x86_64">hvm</type></os>
   <devices>
-    <interface type="network"><source network="default"/></interface>
+    <interface type="network"><mac address="%s"/><source network="default"/></interface>
   </devices>
-</domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4),
+</domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4, macFor(i)),
 		ObservedAt: timestamppb.New(now),
 	}
 }
@@ -431,6 +431,17 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 	capacity := uint64(500 * gib)
 	res := &agentv1.HostResources{
 		Networks: h.networkList(),
+		Devices: []*agentv1.HostResources_NodeDevice{
+			{Name: "pci_0000_01_00_0", Type: "pci", Address: "0000:01:00.0", VendorId: "10de", ProductId: "2684", Vendor: "NVIDIA Corporation", Product: "AD102 [GeForce RTX 4090]", Class: "0x030000", IommuGroup: 14, Driver: "vfio-pci", NumaNode: 0},
+			{Name: "pci_0000_01_00_1", Type: "pci", Address: "0000:01:00.1", VendorId: "10de", ProductId: "22ba", Vendor: "NVIDIA Corporation", Product: "AD102 High Definition Audio", Class: "0x040300", IommuGroup: 14, Driver: "vfio-pci", NumaNode: 0},
+			{Name: "pci_0000_03_00_0", Type: "pci", Address: "0000:03:00.0", VendorId: "144d", ProductId: "a80a", Vendor: "Samsung", Product: "NVMe SSD Controller", Class: "0x010802", IommuGroup: 20, Driver: "nvme", NumaNode: 0},
+		},
+		Interfaces: []*agentv1.HostResources_HostInterface{
+			{Name: "eno1", Kind: "physical", Mac: "aa:bb:cc:00:00:01", Mtu: 1500, LinkUp: true, SpeedMbps: 10000, Driver: "ixgbe", Master: "br0"},
+			{Name: "eno2", Kind: "physical", Mac: "aa:bb:cc:00:00:02", Mtu: 1500, Driver: "ixgbe"},
+			{Name: "br0", Kind: "bridge", Mac: "aa:bb:cc:00:00:01", Mtu: 1500, LinkUp: true, Addresses: []string{"10.0.0.2/24"}},
+			{Name: "virbr0", Kind: "bridge", Mac: "52:54:00:aa:bb:cc", Mtu: 1500, LinkUp: true, Addresses: []string{"192.168.122.1/24"}},
+		},
 		Pools: []*agentv1.HostResources_StoragePool{
 			{
 				Name: "default", Uuid: h.cfg.HostUUID + "-pool-default", Active: true, Persistent: true, Autostart: true,
@@ -659,4 +670,32 @@ func (h *Hypervisor) ChangeInterface(_ context.Context, cmd *agentv1.ChangeInter
 		return err
 	}
 	return nil
+}
+
+// macFor is the MAC address of the first NIC of the i-th made-up VM.
+func macFor(i int) string { return fmt.Sprintf("52:54:00:00:00:%02x", i+1) }
+
+// Addresses reports one address for every running VM, each from a different source in turn
+// (guest agent, DHCP lease, ARP), so the UI shows all three.
+func (h *Hypervisor) Addresses(context.Context) (*agentv1.VmAddresses, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := &agentv1.VmAddresses{}
+	for i, uuid := range h.order {
+		if h.vms[uuid].GetState() != agentv1.Vm_STATE_RUNNING {
+			continue
+		}
+		src := []string{"agent", "lease", "arp"}[i%3]
+		prefix := uint32(24)
+		if src == "arp" {
+			prefix = 0
+		}
+		out.Vms = append(out.Vms, &agentv1.VmAddresses_Vm{VmUuid: uuid, Interfaces: []*agentv1.VmAddresses_Interface{{
+			Name: "eth0", Mac: macFor(i),
+			Addresses: []*agentv1.VmAddresses_Address{{
+				Ip: fmt.Sprintf("192.168.122.%d", 10+i), Prefix: prefix, Family: "ipv4", Source: src,
+			}},
+		}}})
+	}
+	return out, nil
 }

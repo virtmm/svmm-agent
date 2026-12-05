@@ -62,6 +62,7 @@ func run() error {
 		HeartbeatInterval: cfg.HeartbeatInterval,
 		UsageInterval:     cfg.UsageInterval,
 		ResourcesInterval: agent.DefaultResourcesInterval,
+		AddressesInterval: agent.DefaultAddressesInterval,
 		Hypervisor:        hv,
 		Insecure:          cfg.Insecure,
 		Logger:            logger,
