@@ -5,6 +5,7 @@
 package fake
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -45,6 +46,8 @@ type Hypervisor struct {
 	usage map[string]*usageState
 	// nets are the virtual networks, in the order they were made.
 	nets []*agentv1.HostResources_Network
+	// extraPools are the storage pools made after start, next to the built-in default and iso.
+	extraPools []*agentv1.HostResources_StoragePool
 	// volumes are the volumes of each pool.
 	volumes map[string][]*agentv1.PoolVolumes_Volume
 }
@@ -424,7 +427,7 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 	const gib = 1 << 30
 	used := uint64(len(h.vms)) * 20 * gib
 	capacity := uint64(500 * gib)
-	return &agentv1.HostResources{
+	res := &agentv1.HostResources{
 		Networks: h.networkList(),
 		Pools: []*agentv1.HostResources_StoragePool{
 			{
@@ -434,7 +437,11 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 			},
 			{Name: "iso", Uuid: h.cfg.HostUUID + "-pool-iso", Persistent: true, Type: "dir", Path: "/isos"},
 		},
-	}, nil
+	}
+	for _, p := range h.extraPools {
+		res.Pools = append(res.Pools, proto.Clone(p).(*agentv1.HostResources_StoragePool))
+	}
+	return res, nil
 }
 
 // networkList copies the networks, so a report never shares memory with later changes.
@@ -564,6 +571,90 @@ func (h *Hypervisor) ChangeMedia(_ context.Context, uuid, _, _ string) error {
 	defer h.mu.Unlock()
 	if _, ok := h.vms[uuid]; !ok {
 		return hypervisor.ErrNotFound
+	}
+	return nil
+}
+
+func (h *Hypervisor) extraPool(name string) (int, *agentv1.HostResources_StoragePool) {
+	for i, p := range h.extraPools {
+		if p.GetName() == name {
+			return i, p
+		}
+	}
+	return -1, nil
+}
+
+// CreatePool checks the request like the real agent and adds the pool.
+func (h *Hypervisor) CreatePool(_ context.Context, cmd *agentv1.CreatePoolCommand) error {
+	if _, err := domainxml.BuildPool(cmd); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, p := h.extraPool(cmd.GetName()); p != nil || cmd.GetName() == "default" || cmd.GetName() == "iso" {
+		return fmt.Errorf("%w: a pool named %q exists", domainxml.ErrInvalidSpec, cmd.GetName())
+	}
+	typ := "dir"
+	if cmd.GetType() == agentv1.CreatePoolCommand_TYPE_NETFS {
+		typ = "netfs"
+	}
+	h.extraPools = append(h.extraPools, &agentv1.HostResources_StoragePool{
+		Name: cmd.GetName(), Uuid: fmt.Sprintf("%s-pool-%s", h.cfg.HostUUID, cmd.GetName()),
+		Active: cmd.GetStart(), Persistent: true, Autostart: cmd.GetAutostart(), Type: typ, Path: cmd.GetTargetPath(),
+	})
+	return nil
+}
+
+// PoolAction acts on a fake pool. The built-in pools can be started and stopped like the
+// others only in name: they are always reported as they are.
+func (h *Hypervisor) PoolAction(_ context.Context, name string, action agentv1.PoolActionCommand_Action, _ bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	i, p := h.extraPool(name)
+	if p == nil {
+		if name == "default" || name == "iso" {
+			if action == agentv1.PoolActionCommand_ACTION_DELETE {
+				return hypervisor.ErrInvalidState
+			}
+			return nil
+		}
+		return hypervisor.ErrNotFound
+	}
+	switch action {
+	case agentv1.PoolActionCommand_ACTION_START:
+		p.Active = true
+	case agentv1.PoolActionCommand_ACTION_STOP:
+		p.Active = false
+	case agentv1.PoolActionCommand_ACTION_REFRESH:
+		if !p.GetActive() {
+			return hypervisor.ErrInvalidState
+		}
+	case agentv1.PoolActionCommand_ACTION_DELETE:
+		h.extraPools = append(h.extraPools[:i], h.extraPools[i+1:]...)
+	case agentv1.PoolActionCommand_ACTION_AUTOSTART_ON:
+		p.Autostart = true
+	case agentv1.PoolActionCommand_ACTION_AUTOSTART_OFF:
+		p.Autostart = false
+	default:
+		return hypervisor.ErrUnsupported
+	}
+	return nil
+}
+
+// ChangeInterface checks the request and accepts it for a VM that exists; the fake VMs have
+// no NICs to show it.
+func (h *Hypervisor) ChangeInterface(_ context.Context, cmd *agentv1.ChangeInterfaceCommand) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.vms[cmd.GetVmUuid()]; !ok {
+		return hypervisor.ErrNotFound
+	}
+	if cmd.GetOp() == agentv1.ChangeInterfaceCommand_OP_ADD {
+		_, err := domainxml.BuildInterface(domainxml.Interface{
+			Type: cmd.GetType(), Source: cmd.GetSource(), Model: cmp.Or(cmd.GetModel(), "virtio"),
+			MAC: cmp.Or(cmd.GetMac(), domainxml.RandomMAC()),
+		})
+		return err
 	}
 	return nil
 }

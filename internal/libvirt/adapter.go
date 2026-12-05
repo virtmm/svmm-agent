@@ -68,11 +68,7 @@ func (d *realDomain) Create() error                 { return d.Domain.Create() }
 func (d *realDomain) Shutdown() error               { return d.Domain.Shutdown() }
 func (d *realDomain) Destroy() error                { return d.Domain.Destroy() }
 func (d *realDomain) UpdateDevice(xml string, live bool) error {
-	flags := lv.DOMAIN_DEVICE_MODIFY_CONFIG
-	if live {
-		flags |= lv.DOMAIN_DEVICE_MODIFY_LIVE
-	}
-	return d.UpdateDeviceFlags(xml, flags)
+	return d.UpdateDeviceFlags(xml, deviceFlags(live))
 }
 func (d *realDomain) Undefine() error {
 	return d.UndefineFlags(lv.DOMAIN_UNDEFINE_MANAGED_SAVE | lv.DOMAIN_UNDEFINE_SNAPSHOTS_METADATA | lv.DOMAIN_UNDEFINE_NVRAM)
@@ -253,8 +249,8 @@ func volumeXML(name, format string, capacity uint64) string {
 	return string(out)
 }
 
-func (c *realConn) DomainCapabilities(arch string) (string, error) {
-	return c.GetDomainCapabilities("", arch, "", "", 0)
+func (c *realConn) DomainCapabilities(arch, machine string) (string, error) {
+	return c.GetDomainCapabilities("", arch, machine, "", 0)
 }
 
 // memoryStatsPeriod is how often (s) the guest's balloon driver reports memory
@@ -384,4 +380,75 @@ func (c *realConn) LookupNetwork(name string) (Network, error) {
 		return nil, err
 	}
 	return &realNetwork{n}, nil
+}
+
+func deviceFlags(live bool) lv.DomainDeviceModifyFlags {
+	flags := lv.DOMAIN_DEVICE_MODIFY_CONFIG
+	if live {
+		flags |= lv.DOMAIN_DEVICE_MODIFY_LIVE
+	}
+	return flags
+}
+
+func (d *realDomain) AttachDevice(xml string, live bool) error {
+	return d.AttachDeviceFlags(xml, deviceFlags(live))
+}
+
+func (d *realDomain) DetachDevice(xml string, live bool) error {
+	return d.DetachDeviceFlags(xml, deviceFlags(live))
+}
+
+type realPool struct{ *lv.StoragePool }
+
+func (p *realPool) Active() (bool, error)      { return p.IsActive() }
+func (p *realPool) Start() error               { return p.Create(0) }
+func (p *realPool) Stop() error                { return p.Destroy() }
+func (p *realPool) Undefine() error            { return p.StoragePool.Undefine() }
+func (p *realPool) SetAutostart(on bool) error { return p.StoragePool.SetAutostart(on) }
+func (p *realPool) Refresh() error             { return p.StoragePool.Refresh(0) }
+func (p *realPool) Free() error                { return p.StoragePool.Free() }
+
+func (p *realPool) DeleteVolumes() error {
+	vols, err := p.ListAllStorageVolumes(0)
+	if err != nil {
+		return err
+	}
+	var first error
+	for i := range vols {
+		if err := vols[i].Delete(0); err != nil && first == nil {
+			first = err
+		}
+		_ = vols[i].Free()
+	}
+	return first
+}
+
+func (p *realPool) TargetPath() (string, error) {
+	desc, err := p.GetXMLDesc(0)
+	if err != nil {
+		return "", err
+	}
+	var doc struct {
+		Path string `xml:"target>path"`
+	}
+	if err := xml.Unmarshal([]byte(desc), &doc); err != nil {
+		return "", err
+	}
+	return doc.Path, nil
+}
+
+func (c *realConn) DefinePool(xmlDesc string) (StoragePool, error) {
+	p, err := c.StoragePoolDefineXML(xmlDesc, 0)
+	if err != nil {
+		return nil, err
+	}
+	return &realPool{p}, nil
+}
+
+func (c *realConn) LookupPool(name string) (StoragePool, error) {
+	p, err := c.LookupStoragePoolByName(name)
+	if err != nil {
+		return nil, err
+	}
+	return &realPool{p}, nil
 }

@@ -76,6 +76,15 @@ type Hypervisor interface {
 	// NetworkAction starts, stops or deletes a virtual network, or sets its autostart.
 	// ErrNotFound for an unknown network; ErrInvalidState for deleting an active one.
 	NetworkAction(ctx context.Context, name string, action agentv1.NetworkActionCommand_Action) error
+	// CreatePool defines a storage pool (dir or netfs) and starts it when asked. Invalid
+	// requests fail with an error wrapping domainxml.ErrInvalidSpec.
+	CreatePool(ctx context.Context, cmd *agentv1.CreatePoolCommand) error
+	// PoolAction starts, stops, refreshes or deletes a storage pool, or sets its autostart.
+	// ErrNotFound for an unknown pool; ErrInvalidState for deleting a pool a VM uses.
+	PoolAction(ctx context.Context, name string, action agentv1.PoolActionCommand_Action, deleteVolumes bool) error
+	// ChangeInterface adds, edits, removes or plugs/unplugs a NIC of a VM, live and in the
+	// saved definition. ErrNotFound for an unknown VM or NIC.
+	ChangeInterface(ctx context.Context, cmd *agentv1.ChangeInterfaceCommand) error
 	// Volumes lists the volumes of a storage pool (at most a limit; the report says when
 	// there were more). ErrNotFound for an unknown pool.
 	Volumes(ctx context.Context, pool string) (*agentv1.PoolVolumes, error)
@@ -168,5 +177,15 @@ func (Unsupported) CreateNetwork(context.Context, *agentv1.CreateNetworkCommand)
 	return ErrUnsupported
 }
 func (Unsupported) NetworkAction(context.Context, string, agentv1.NetworkActionCommand_Action) error {
+	return ErrUnsupported
+}
+
+func (Unsupported) CreatePool(context.Context, *agentv1.CreatePoolCommand) error {
+	return ErrUnsupported
+}
+func (Unsupported) PoolAction(context.Context, string, agentv1.PoolActionCommand_Action, bool) error {
+	return ErrUnsupported
+}
+func (Unsupported) ChangeInterface(context.Context, *agentv1.ChangeInterfaceCommand) error {
 	return ErrUnsupported
 }

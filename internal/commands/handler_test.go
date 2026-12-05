@@ -576,3 +576,85 @@ func TestVolumeAndMediaCommands(t *testing.T) {
 		t.Fatalf("no drive: %+v", out)
 	}
 }
+
+func (m *mock) CreatePool(_ context.Context, cmd *agentv1.CreatePoolCommand) error {
+	m.calls = append(m.calls, "mkpool:"+cmd.GetName())
+	return m.err
+}
+
+func (m *mock) PoolAction(_ context.Context, name string, a agentv1.PoolActionCommand_Action, del bool) error {
+	m.calls = append(m.calls, fmt.Sprintf("poolact:%s:%s:%v", name, a, del))
+	return m.err
+}
+
+func (m *mock) ChangeInterface(_ context.Context, cmd *agentv1.ChangeInterfaceCommand) error {
+	m.calls = append(m.calls, "nic:"+cmd.GetVmUuid()+":"+cmd.GetOp().String())
+	return m.err
+}
+
+func TestPoolCommands(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+	ctx := context.Background()
+
+	create, _ := events.NewCreatePool(&agentv1.CreatePoolCommand{Name: "p"}, now)
+	act, _ := events.NewPoolAction("p", agentv1.PoolActionCommand_ACTION_DELETE, true, now)
+	for _, ev := range []*cloudeventsv1.CloudEvent{create, act} {
+		if !commands.IsCommand(ev) {
+			t.Fatalf("%s is not a command", ev.GetType())
+		}
+		if out := h.Handle(ctx, ev); out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || !out.Resources {
+			t.Fatalf("out = %+v", out)
+		}
+	}
+	if len(m.calls) != 2 || m.calls[0] != "mkpool:p" || m.calls[1] != "poolact:p:ACTION_DELETE:true" {
+		t.Fatalf("calls = %v", m.calls)
+	}
+
+	noName, _ := events.NewCreatePool(&agentv1.CreatePoolCommand{}, now)
+	noAction, _ := events.NewPoolAction("p", agentv1.PoolActionCommand_ACTION_UNSPECIFIED, false, now)
+	for _, ev := range []*cloudeventsv1.CloudEvent{noName, noAction} {
+		out := h.Handle(ctx, ev)
+		if out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.Resources {
+			t.Fatalf("%s: %+v", ev.GetType(), out)
+		}
+	}
+
+	m.err = domainxml.ErrInvalidSpec
+	if out := h.Handle(ctx, create); out.Resources {
+		t.Fatalf("an invalid pool is not reported: %+v", out)
+	}
+	m.err = errors.New("did not start")
+	if out := h.Handle(ctx, create); out.Result.GetStatus() == agentv1.CommandResult_STATUS_OK || !out.Resources {
+		t.Fatalf("a defined pool that failed to start is reported: %+v", out)
+	}
+	m.err = hypervisor.ErrInvalidState
+	if out := h.Handle(ctx, act); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_STATE || out.Resources {
+		t.Fatalf("pool in use: %+v", out)
+	}
+}
+
+func TestChangeInterfaceCommand(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+	ctx := context.Background()
+
+	ev, _ := events.NewChangeInterface(&agentv1.ChangeInterfaceCommand{VmUuid: "vm-1", Op: agentv1.ChangeInterfaceCommand_OP_ADD}, now)
+	if !commands.IsCommand(ev) {
+		t.Fatal("change_interface is not a command")
+	}
+	out := h.Handle(ctx, ev)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.ChangedVM != "vm-1" || m.calls[0] != "nic:vm-1:OP_ADD" {
+		t.Fatalf("out = %+v calls = %v", out, m.calls)
+	}
+	bad, _ := events.NewChangeInterface(&agentv1.ChangeInterfaceCommand{VmUuid: "vm-1"}, now)
+	if out := h.Handle(ctx, bad); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.ChangedVM != "" {
+		t.Fatalf("no op: %+v", out)
+	}
+	m.err = hypervisor.ErrNotFound
+	if out := h.Handle(ctx, ev); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND || out.ChangedVM != "" {
+		t.Fatalf("unknown VM: %+v", out)
+	}
+}

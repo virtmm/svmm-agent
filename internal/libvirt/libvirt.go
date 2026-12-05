@@ -39,9 +39,9 @@ type Conn interface {
 	ListDomains() ([]Domain, error)
 	LookupDomain(uuid string) (Domain, error)
 	LookupDomainByName(name string) (Domain, error)
-	// DomainCapabilities returns libvirt's domain capabilities XML for an architecture
-	// (default machine type).
-	DomainCapabilities(arch string) (string, error)
+	// DomainCapabilities returns libvirt's domain capabilities XML for an architecture and
+	// machine type (empty: the default machine).
+	DomainCapabilities(arch, machine string) (string, error)
 	// DomainStats samples the running domains.
 	DomainStats() ([]DomainStat, error)
 	// ListNetworks and ListStoragePools describe the virtual networks and storage pools.
@@ -52,6 +52,10 @@ type Conn interface {
 	// LookupNetwork finds a virtual network by name. A missing one gives an error
 	// for which IsNoNetwork is true.
 	LookupNetwork(name string) (Network, error)
+	// DefinePool defines a persistent storage pool from XML; LookupPool finds one by name (a
+	// missing one gives an error for which isNoStorage is true).
+	DefinePool(xml string) (StoragePool, error)
+	LookupPool(name string) (StoragePool, error)
 	// DefineDomain defines a persistent domain from XML.
 	DefineDomain(xml string) (Domain, error)
 	// CreateVolume makes a volume in a storage pool and returns its path.
@@ -83,6 +87,10 @@ type Domain interface {
 	// UpdateDevice changes a device of the saved definition and, when live is set, of the
 	// running VM too.
 	UpdateDevice(xml string, live bool) error
+	// AttachDevice and DetachDevice add or remove a device in the saved definition and, when
+	// live is set, in the running VM too.
+	AttachDevice(xml string, live bool) error
+	DetachDevice(xml string, live bool) error
 	// Undefine removes the definition with its NVRAM, snapshot metadata and managed save.
 	Undefine() error
 	Reboot() error
@@ -238,6 +246,7 @@ func (h *Hypervisor) capabilities(c Conn, caps string) *agentv1.HostCapabilities
 	}
 	out.HardwareVirtualization, out.GuestArchitectures = guests(caps)
 	out.Domain, out.DomainError = guestCapabilities(c, caps)
+	out.Guests, out.GuestMachines = allGuestCapabilities(c, caps)
 	for _, tool := range tools {
 		if _, err := h.findTool(tool); err == nil {
 			out.AvailableTools = append(out.AvailableTools, tool)

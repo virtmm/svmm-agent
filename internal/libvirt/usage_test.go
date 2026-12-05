@@ -31,9 +31,9 @@ type capsConn struct {
 	err     error
 }
 
-func (c capsConn) GetCapabilities() (string, error)           { return capsWithSnapshots, nil }
-func (c capsConn) DomainCapabilities(string) (string, error)  { return c.domcaps, c.err }
-func (c capsConn) DomainStats() ([]libvirt.DomainStat, error) { return c.stats, c.err }
+func (c capsConn) GetCapabilities() (string, error)                  { return capsWithSnapshots, nil }
+func (c capsConn) DomainCapabilities(string, string) (string, error) { return c.domcaps, c.err }
+func (c capsConn) DomainStats() ([]libvirt.DomainStat, error)        { return c.stats, c.err }
 
 func hvWith(c capsConn) *libvirt.Hypervisor {
 	c.fakeConn = &fakeConn{}
@@ -122,5 +122,50 @@ func TestUsageSamples(t *testing.T) {
 func TestUsageFailure(t *testing.T) {
 	if _, err := hvWith(capsConn{err: errors.New("down")}).Usage(context.Background()); err == nil {
 		t.Fatal("error swallowed")
+	}
+}
+
+const capsManyGuests = `<capabilities><host><uuid>host-1</uuid></host>
+<guest><os_type>hvm</os_type><arch name="x86_64"><domain type="kvm"/>
+<machine>pc-i440fx-9.0</machine><machine canonical='pc-i440fx-9.0'>pc</machine>
+<machine>pc-q35-9.0</machine><machine canonical='pc-q35-9.0'>q35</machine></arch></guest>
+<guest><os_type>hvm</os_type><arch name="aarch64"><domain type="qemu"/>
+<machine>virt-9.0</machine><machine canonical='virt-9.0'>virt</machine></arch></guest></capabilities>`
+
+type guestsConn struct {
+	*fakeConn
+	asked [][2]string
+}
+
+func (c *guestsConn) GetCapabilities() (string, error) { return capsManyGuests, nil }
+func (c *guestsConn) DomainCapabilities(arch, machine string) (string, error) {
+	c.asked = append(c.asked, [2]string{arch, machine})
+	if arch == "aarch64" && machine == "virt" {
+		return "", errors.New("no emulator")
+	}
+	return strings.Replace(domcapsXML, "<arch>x86_64</arch>", "<arch>"+arch+"</arch>", 1), nil
+}
+
+func TestRegistrationReportsEveryGuestArchitectureAndMachine(t *testing.T) {
+	c := &guestsConn{fakeConn: &fakeConn{}}
+	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+	reg, err := hv.Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caps := reg.GetCapabilities()
+	gm := caps.GetGuestMachines()
+	if len(gm) != 2 || gm[0].GetArch() != "aarch64" || gm[1].GetArch() != "x86_64" ||
+		gm[1].GetDefaultMachine() != "pc-i440fx-9.0" || len(gm[1].GetMachines()) != 4 {
+		t.Fatalf("guest machines = %v", gm)
+	}
+	// Versioned machines behind an alias are not asked about; an arch that fails is left out.
+	asked := map[[2]string]bool{}
+	for _, a := range c.asked {
+		asked[a] = true
+	}
+	if asked[[2]string{"x86_64", "pc-q35-9.0"}] || !asked[[2]string{"x86_64", "q35"}] || !asked[[2]string{"aarch64", "virt"}] ||
+		len(caps.GetGuests()) != 2 {
+		t.Fatalf("guests = %v (asked %v)", caps.GetGuests(), c.asked)
 	}
 }

@@ -71,6 +71,7 @@ func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
 		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole,
 		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction, events.TypeDeleteVM,
+		events.TypeCreatePool, events.TypePoolAction, events.TypeChangeInterface,
 		events.TypeListVolumes, events.TypeDeleteVolume, events.TypeChangeMedia:
 		return true
 	}
@@ -116,6 +117,12 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.Resources = h.createNetwork(ctx, ev)
 	case events.TypeNetworkAction:
 		out.Result, out.Resources = h.networkAction(ctx, ev)
+	case events.TypeCreatePool:
+		out.Result, out.Resources = h.createPool(ctx, ev)
+	case events.TypePoolAction:
+		out.Result, out.Resources = h.poolAction(ctx, ev)
+	case events.TypeChangeInterface:
+		out.Result, out.ChangedVM = h.changeInterface(ctx, ev)
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:
@@ -370,4 +377,41 @@ func (h *Handler) networkAction(ctx context.Context, ev *cloudeventsv1.CloudEven
 		return fromError(err), false
 	}
 	return success(), true
+}
+
+// createPool defines a storage pool. A pool that was defined but did not start exists, so the
+// resources are reported again unless the request itself was invalid.
+func (h *Handler) createPool(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
+	cmd, err := events.ParseCreatePool(ev)
+	if err != nil || cmd.GetName() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "create_pool needs a name"), false
+	}
+	if err := h.hv.CreatePool(ctx, cmd); err != nil {
+		return fromError(err), !errors.Is(err, domainxml.ErrInvalidSpec)
+	}
+	return success(), true
+}
+
+// poolAction acts on an existing storage pool.
+func (h *Handler) poolAction(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, bool) {
+	cmd, err := events.ParsePoolAction(ev)
+	if err != nil || cmd.GetName() == "" || cmd.GetAction() == agentv1.PoolActionCommand_ACTION_UNSPECIFIED {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "pool_action needs a name and an action"), false
+	}
+	if err := h.hv.PoolAction(ctx, cmd.GetName(), cmd.GetAction(), cmd.GetDeleteVolumes()); err != nil {
+		return fromError(err), false
+	}
+	return success(), true
+}
+
+// changeInterface adds, edits, removes or plugs a NIC; the changed VM is reported again.
+func (h *Handler) changeInterface(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseChangeInterface(ev)
+	if err != nil || cmd.GetVmUuid() == "" || cmd.GetOp() == agentv1.ChangeInterfaceCommand_OP_UNSPECIFIED {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_interface needs a vm_uuid and an operation"), ""
+	}
+	if err := h.hv.ChangeInterface(ctx, cmd); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetVmUuid()
 }

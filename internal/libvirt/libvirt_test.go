@@ -57,6 +57,20 @@ func (d fakeDomain) UpdateDevice(xml string, live bool) error {
 	}
 	return nil
 }
+func (d fakeDomain) AttachDevice(xml string, live bool) error {
+	if d.conn != nil {
+		d.conn.attached = append(d.conn.attached, xml)
+		d.conn.devLive = append(d.conn.devLive, live)
+	}
+	return nil
+}
+func (d fakeDomain) DetachDevice(xml string, live bool) error {
+	if d.conn != nil {
+		d.conn.detached = append(d.conn.detached, xml)
+		d.conn.devLive = append(d.conn.devLive, live)
+	}
+	return nil
+}
 func (d fakeDomain) Undefine() error {
 	if d.undefined != nil {
 		*d.undefined++
@@ -86,6 +100,10 @@ type fakeConn struct {
 	undefined      int
 	poolVols       map[string][]libvirt.VolumeInfo
 	volumeErr2     error
+	pools          map[string]*fakePool
+	attached       []string
+	detached       []string
+	devLive        []bool
 	updates        []string
 	updateLive     []bool
 	others         []fakeDomain
@@ -102,7 +120,7 @@ func (c *fakeConn) GetNodeInfo() (*lv.NodeInfo, error) {
 	return &lv.NodeInfo{Model: "M1", Cpus: 8, Memory: 1024}, nil
 }
 func (c *fakeConn) GetCapabilities() (string, error) { return caps, nil }
-func (c *fakeConn) DomainCapabilities(string) (string, error) {
+func (c *fakeConn) DomainCapabilities(string, string) (string, error) {
 	return "", errors.New("no domain capabilities")
 }
 func (c *fakeConn) DomainStats() ([]libvirt.DomainStat, error)    { return nil, nil }

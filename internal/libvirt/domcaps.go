@@ -4,6 +4,8 @@ import (
 	"encoding/xml"
 	"fmt"
 	"slices"
+	"sort"
+	"strings"
 
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 	"libvirt.org/go/libvirtxml"
@@ -119,7 +121,7 @@ func guestCapabilities(c Conn, caps string) (*agentv1.DomainCapabilities, string
 	if arch == "" {
 		return nil, "the host architecture is not in libvirt's capabilities"
 	}
-	dc, err := c.DomainCapabilities(arch)
+	dc, err := c.DomainCapabilities(arch, "")
 	if err != nil {
 		return nil, fmt.Sprintf("libvirt could not describe %s guests: %v", arch, err)
 	}
@@ -128,4 +130,105 @@ func guestCapabilities(c Conn, caps string) (*agentv1.DomainCapabilities, string
 		return nil, fmt.Sprintf("libvirt's answer for %s guests could not be read: %v", arch, err)
 	}
 	return out, ""
+}
+
+// guestMachines reads, for every guest architecture of the hypervisor capabilities, its
+// machine types in the order libvirt lists them (the first is the default) and the names
+// that are aliases (pc, q35, virt) of a versioned machine.
+func guestMachines(caps string) []machineList {
+	var doc struct {
+		Guests []struct {
+			Arch struct {
+				Name     string `xml:"name,attr"`
+				Machines []struct {
+					Canonical string `xml:"canonical,attr"`
+					Name      string `xml:",chardata"`
+				} `xml:"machine"`
+			} `xml:"arch"`
+		} `xml:"guest"`
+	}
+	if err := xml.Unmarshal([]byte(caps), &doc); err != nil {
+		return nil
+	}
+	byArch := map[string]*machineList{}
+	var order []string
+	for _, g := range doc.Guests {
+		name := g.Arch.Name
+		if name == "" {
+			continue
+		}
+		ml := byArch[name]
+		if ml == nil {
+			ml = &machineList{Arch: name, targets: map[string]bool{}}
+			byArch[name] = ml
+			order = append(order, name)
+		}
+		for _, m := range g.Arch.Machines {
+			n := strings.TrimSpace(m.Name)
+			if n == "" || slices.Contains(ml.Machines, n) {
+				continue
+			}
+			ml.Machines = append(ml.Machines, n)
+			if m.Canonical != "" {
+				ml.targets[m.Canonical] = true
+			}
+		}
+	}
+	sort.Strings(order)
+	out := make([]machineList, 0, len(order))
+	for _, name := range order {
+		out = append(out, *byArch[name])
+	}
+	return out
+}
+
+// machineList is the machine types of one guest architecture.
+type machineList struct {
+	Arch     string
+	Machines []string
+	// targets are the versioned machines some alias points to; asking about them as well
+	// would repeat what their alias says.
+	targets map[string]bool
+}
+
+// allGuestCapabilities describes every guest architecture and machine type of the host, not
+// only its own: the machine types of each architecture, and what a guest can use on each
+// machine that is not the target of an alias. Best effort, like the rest of the
+// capabilities: machines libvirt cannot describe (for example without an emulator
+// installed) are left out.
+func allGuestCapabilities(c Conn, caps string) ([]*agentv1.DomainCapabilities, []*agentv1.GuestMachines) {
+	var guests []*agentv1.DomainCapabilities
+	var machines []*agentv1.GuestMachines
+	for _, ml := range guestMachines(caps) {
+		gm := &agentv1.GuestMachines{Arch: ml.Arch, Machines: ml.Machines}
+		if len(ml.Machines) > 0 {
+			gm.DefaultMachine = ml.Machines[0]
+		}
+		machines = append(machines, gm)
+
+		ask := []string{}
+		for _, m := range ml.Machines {
+			if !ml.targets[m] {
+				ask = append(ask, m)
+			}
+		}
+		if len(ask) == 0 {
+			ask = []string{""}
+		}
+		for _, m := range ask {
+			raw, err := c.DomainCapabilities(ml.Arch, m)
+			if err != nil {
+				continue
+			}
+			dc, err := domainCapabilities(raw, caps, ml.Arch)
+			if err != nil {
+				continue
+			}
+			if m != "" && dc.Machine == "" {
+				dc.Machine = m
+			}
+			guests = append(guests, dc)
+		}
+	}
+	return guests, machines
 }
