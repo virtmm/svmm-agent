@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
 	"os/exec"
 	"os/user"
 	"runtime"
@@ -114,6 +115,9 @@ type Hypervisor struct {
 	// findTool locates a helper program on the host (exec.LookPath).
 	findTool func(string) (string, error)
 
+	// readFile reads host files such as /etc/os-release (os.ReadFile).
+	readFile readFunc
+
 	mu   sync.Mutex
 	conn Conn
 }
@@ -126,7 +130,7 @@ func New(uri string, dial Dialer) *Hypervisor {
 	if dial == nil {
 		dial = Dial
 	}
-	return &Hypervisor{uri: uri, dial: dial, findTool: exec.LookPath}
+	return &Hypervisor{uri: uri, dial: dial, findTool: exec.LookPath, readFile: os.ReadFile}
 }
 
 // DefaultURI is the libvirt URI used when none is configured: the per-user
@@ -201,13 +205,14 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 	reg := &agentv1.Registration{
 		ConnectionType: connectionType(h.uri),
 		Host: &agentv1.HostHardware{
-			Uuid:        uuid,
-			Hostname:    hostname,
-			Os:          &agentv1.OperatingSystem{Name: runtime.GOOS},
-			CpuModel:    info.Model,
-			CpuCount:    uint32(info.Cpus),
-			MemoryBytes: info.Memory << 10, // libvirt reports KiB
-			Nics:        nics(),
+			Uuid:          uuid,
+			Hostname:      hostname,
+			Os:            hostOS(h.readFile),
+			CpuModel:      info.Model,
+			CpuCount:      uint32(info.Cpus),
+			MemoryBytes:   info.Memory << 10, // libvirt reports KiB
+			Nics:          nics(),
+			CpuGeneration: cpuGeneration(caps),
 		},
 		Capabilities: h.capabilities(c, caps),
 	}
@@ -221,6 +226,9 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 
 // SetToolFinder replaces how helper tools are looked up on the host (default
 // exec.LookPath). For tests.
+// SetFileReader replaces how host files are read (default os.ReadFile). For tests.
+func (h *Hypervisor) SetFileReader(read func(string) ([]byte, error)) { h.readFile = read }
+
 func (h *Hypervisor) SetToolFinder(find func(string) (string, error)) { h.findTool = find }
 
 // tools are the helper programs some features depend on; those found on the host
@@ -247,6 +255,7 @@ func (h *Hypervisor) capabilities(c Conn, caps string) *agentv1.HostCapabilities
 	out.HardwareVirtualization, out.GuestArchitectures = guests(caps)
 	out.Domain, out.DomainError = guestCapabilities(c, caps)
 	out.Guests, out.GuestMachines = allGuestCapabilities(c, caps)
+	out.TunedProfile = tunedProfile(h.readFile)
 	for _, tool := range tools {
 		if _, err := h.findTool(tool); err == nil {
 			out.AvailableTools = append(out.AvailableTools, tool)

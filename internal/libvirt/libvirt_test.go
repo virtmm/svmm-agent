@@ -156,6 +156,12 @@ func (c *fakeConn) domain() fakeDomain {
 
 func newHV(state lv.DomainState) (*libvirt.Hypervisor, *fakeConn) {
 	c := &fakeConn{dom: fakeDomain{uuid: "vm-1", name: "linux-vm", state: state}}
+	hv, _ := newHVWith(c)
+	return hv, c
+}
+
+// newHVWith is a Hypervisor over any Conn.
+func newHVWith(c libvirt.Conn) (*libvirt.Hypervisor, libvirt.Conn) {
 	hv := libvirt.New("qemu:///session", func(string) (libvirt.Conn, error) { return c, nil })
 	hv.SetToolFinder(func(name string) (string, error) {
 		if name == "qemu-img" || name == "swtpm" {

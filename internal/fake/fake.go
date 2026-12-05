@@ -110,12 +110,13 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 		ConnectionType: ct,
 		User:           h.cfg.User,
 		Host: &agentv1.HostHardware{
-			Uuid:        h.cfg.HostUUID,
-			Hostname:    h.cfg.Hostname,
-			Os:          &agentv1.OperatingSystem{Name: "linux", Version: "Fake Linux 1", Kernel: "6.0.0-fake"},
-			CpuModel:    "Fake CPU @ 3.0GHz",
-			CpuCount:    16,
-			MemoryBytes: 64 << 30,
+			Uuid:          h.cfg.HostUUID,
+			Hostname:      h.cfg.Hostname,
+			Os:            &agentv1.OperatingSystem{Name: "linux", Version: "Fake Linux 1", Kernel: "6.0.0-fake", Id: "fake", VersionId: "1"},
+			CpuModel:      "Fake CPU @ 3.0GHz",
+			CpuGeneration: "Fake-CPU-v2",
+			CpuCount:      16,
+			MemoryBytes:   64 << 30,
 			Nics: []*agentv1.NetworkInterface{
 				{Name: "eno1", Mac: "02:00:00:00:00:01", LinkUp: true, Addresses: []string{"192.0.2.10/24"}},
 				{Name: "eno2", Mac: "02:00:00:00:00:02", LinkUp: false},
@@ -129,6 +130,7 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 			MaxVcpus:               255,
 			GuestArchitectures:     []string{"aarch64", "x86_64"},
 			AvailableTools:         []string{"qemu-img", "swtpm"},
+			TunedProfile:           "virtual-host",
 			Domain: &agentv1.DomainCapabilities{
 				Arch: "x86_64", Machine: "q35", MaxVcpus: 255, Uefi: true,
 				FirmwareValues: []string{"bios", "efi"}, CpuHostModel: "Fake-CPU",
