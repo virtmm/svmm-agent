@@ -46,7 +46,9 @@ type Options struct {
 	Hypervisor hypervisor.Hypervisor
 	// CommandTimeout bounds one command. Zero uses commands.DefaultTimeout.
 	CommandTimeout time.Duration
-	Logger         *zap.Logger
+	// Insecure says the channel has no TLS: that is logged at every connection attempt.
+	Insecure bool
+	Logger   *zap.Logger
 }
 
 // Agent is a gRPC SVMM agent.
@@ -85,6 +87,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	backoff := a.opts.ReconnectMin
 	for {
 		started := time.Now()
+		if a.opts.Insecure {
+			a.opts.Logger.Warn("connecting WITHOUT TLS (-insecure): development only, never in production")
+		}
 		err := a.session(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()

@@ -64,3 +64,21 @@ func TestUsageInterval(t *testing.T) {
 		t.Error("negative flag accepted")
 	}
 }
+
+func TestTLSFilesDefaultToThePKIDirAndCanBeSet(t *testing.T) {
+	cfg, err := config.Load(nil, env(nil), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSCert != config.DefaultPKIDir+"/agent.crt" || cfg.TLSKey != config.DefaultPKIDir+"/agent.key" || cfg.TLSCA != config.DefaultPKIDir+"/ca.crt" {
+		t.Fatalf("defaults: %+v", cfg)
+	}
+
+	cfg, err = config.Load([]string{"-tls-ca", "/flag/ca.crt"}, env(map[string]string{"SVMM_TLS_CERT": "/env/a.crt", "SVMM_TLS_KEY": "/env/a.key", "SVMM_TLS_CA": "/env/ca.crt"}), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TLSCert != "/env/a.crt" || cfg.TLSKey != "/env/a.key" || cfg.TLSCA != "/flag/ca.crt" {
+		t.Fatalf("overrides: %+v", cfg)
+	}
+}

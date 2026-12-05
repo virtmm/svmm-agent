@@ -11,12 +11,11 @@ import (
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/virtmm/svmm-agent/internal/agent"
 	"github.com/virtmm/svmm-agent/internal/config"
 	"github.com/virtmm/svmm-agent/internal/libvirt"
+	"github.com/virtmm/svmm-agent/internal/transport"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
@@ -38,10 +37,9 @@ func run() error {
 	}
 	defer func() { _ = logger.Sync() }()
 
-	creds := credentials.NewTLS(nil)
-	if cfg.Insecure {
-		logger.Warn("TLS disabled: development use only")
-		creds = insecure.NewCredentials()
+	creds, err := transport.Credentials(transport.Files{Cert: cfg.TLSCert, Key: cfg.TLSKey, CA: cfg.TLSCA}, cfg.AgentID, cfg.Insecure)
+	if err != nil {
+		return err
 	}
 	conn, err := grpc.NewClient(cfg.ServerAddr, grpc.WithTransportCredentials(creds))
 	if err != nil {
@@ -65,6 +63,7 @@ func run() error {
 		UsageInterval:     cfg.UsageInterval,
 		ResourcesInterval: agent.DefaultResourcesInterval,
 		Hypervisor:        hv,
+		Insecure:          cfg.Insecure,
 		Logger:            logger,
 	})
 	logger.Info("starting", zap.String("agent_id", cfg.AgentID), zap.String("server", cfg.ServerAddr), zap.String("version", agent.Version), zap.String("libvirt_uri", uri))

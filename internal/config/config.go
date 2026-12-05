@@ -20,9 +20,13 @@ type Config struct {
 	HeartbeatInterval time.Duration
 	// UsageInterval is the time between usage reports; zero disables them.
 	UsageInterval time.Duration
-	// Insecure disables TLS. Only for development: there is no transport
-	// security or authentication yet.
+	// Insecure disables TLS. Only for development: anyone who can reach the server's
+	// port can then claim any agent identity.
 	Insecure bool
+	// TLSCert, TLSKey and TLSCA are the agent's certificate, its key and the CA
+	// that signed the server certificate (mutual TLS). The certificate's common
+	// name must be the agent id.
+	TLSCert, TLSKey, TLSCA string
 	// LibvirtURI is the libvirt connection, for example qemu:///system. Empty
 	// means the platform default (see libvirt.DefaultURI).
 	LibvirtURI string
@@ -33,6 +37,9 @@ const (
 	DefaultServerAddr        = "localhost:50051"
 	DefaultHeartbeatInterval = 30 * time.Second
 	DefaultUsageInterval     = 10 * time.Second
+
+	// DefaultPKIDir holds agent.crt, agent.key and ca.crt unless told otherwise.
+	DefaultPKIDir = "/etc/svmm-agent/pki"
 )
 
 // Load parses args (without the program name) and the environment.
@@ -44,6 +51,9 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		UsageInterval:     DefaultUsageInterval,
 		Insecure:          getenv("SVMM_INSECURE") == "true",
 		LibvirtURI:        getenv("LIBVIRT_URI"),
+		TLSCert:           firstNonEmpty(getenv("SVMM_TLS_CERT"), DefaultPKIDir+"/agent.crt"),
+		TLSKey:            firstNonEmpty(getenv("SVMM_TLS_KEY"), DefaultPKIDir+"/agent.key"),
+		TLSCA:             firstNonEmpty(getenv("SVMM_TLS_CA"), DefaultPKIDir+"/ca.crt"),
 	}
 	if v := getenv("HEARTBEAT_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -67,6 +77,9 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 	fs.DurationVar(&cfg.HeartbeatInterval, "heartbeat-interval", cfg.HeartbeatInterval, "heartbeat interval")
 	fs.DurationVar(&cfg.UsageInterval, "usage-interval", cfg.UsageInterval, "interval of VM CPU and memory usage reports (0 disables)")
 	fs.BoolVar(&cfg.Insecure, "insecure", cfg.Insecure, "disable TLS (development only)")
+	fs.StringVar(&cfg.TLSCert, "tls-cert", cfg.TLSCert, "agent certificate (PEM); its common name must be the agent id")
+	fs.StringVar(&cfg.TLSKey, "tls-key", cfg.TLSKey, "agent private key (PEM)")
+	fs.StringVar(&cfg.TLSCA, "tls-ca", cfg.TLSCA, "CA that signed the server certificate (PEM); the only CA trusted")
 	fs.StringVar(&cfg.LibvirtURI, "libvirt-uri", cfg.LibvirtURI, "libvirt URI (default qemu:///system, qemu:///session on macOS)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err

@@ -18,8 +18,9 @@ make build
 ./bin/svmm-agent -server localhost:50051 -insecure
 ```
 
-There is no transport security or authentication yet, so TLS is on by default and
-`-insecure` (or `SVMM_INSECURE=true`) is needed to talk to a development server.
+The channel uses mutual TLS (see below). `-insecure` (or `SVMM_INSECURE=true`) turns it off and is
+for development only: it is logged at every connection attempt, and the server must be started
+with `GRPC_TLS=false` too.
 
 ## Trying the server without libvirt
 
@@ -43,7 +44,17 @@ Priority: flags > environment > defaults.
 | `-agent-id` | `AGENT_ID` | `svma-<hostname>` | agent identity; sent as the CloudEvent `source` |
 | `-heartbeat-interval` | `HEARTBEAT_INTERVAL` | `30s` | |
 | `-usage-interval` | `USAGE_INTERVAL` | `10s` | CPU and memory usage reports of running VMs; `0` disables |
+| `-tls-cert` | `SVMM_TLS_CERT` | `/etc/svmm-agent/pki/agent.crt` | agent certificate; its common name must equal the agent id |
+| `-tls-key` | `SVMM_TLS_KEY` | `/etc/svmm-agent/pki/agent.key` | its private key |
+| `-tls-ca` | `SVMM_TLS_CA` | `/etc/svmm-agent/pki/ca.crt` | CA that signed the server certificate; the only CA trusted |
 | `-insecure` | `SVMM_INSECURE` | `false` | disable TLS (development only) |
+
+## TLS
+
+The server checks the agent by its certificate and knows it by the certificate's common name, so
+the agent id must be that name (the agent refuses to start otherwise). TLS 1.3 is the minimum and
+only the given CA is trusted. Make certificates by hand with `SVMM/scripts/dev-pki.sh`; see the wiki
+Installation guide.
 
 ## Layout
 
@@ -51,6 +62,7 @@ Priority: flags > environment > defaults.
 cmd/svmm-agent/        main: wiring only
 internal/config/       flags and environment
 internal/agent/        stream session, heartbeats, reconnect
+internal/transport/    TLS credentials (mutual TLS, CA pinning)
 ```
 
 ## Commands
