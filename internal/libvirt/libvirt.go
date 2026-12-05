@@ -56,6 +56,9 @@ type Conn interface {
 	DefineDomain(xml string) (Domain, error)
 	// CreateVolume makes a volume in a storage pool and returns its path.
 	CreateVolume(pool, name, format string, capacity uint64) (string, error)
+	// ListVolumes lists the volumes of a pool by name; with limit > 0 at most that many, and
+	// truncated says there were more. An unknown pool gives an error libvirt marks as such.
+	ListVolumes(pool string, limit int) (vols []VolumeInfo, truncated bool, err error)
 	// DeleteVolumeByPath removes the volume of a storage pool that is the file at path. A path
 	// no pool knows is an error.
 	DeleteVolumeByPath(path string) error
@@ -77,6 +80,9 @@ type Domain interface {
 	Create() error
 	Shutdown() error
 	Destroy() error
+	// UpdateDevice changes a device of the saved definition and, when live is set, of the
+	// running VM too.
+	UpdateDevice(xml string, live bool) error
 	// Undefine removes the definition with its NVRAM, snapshot metadata and managed save.
 	Undefine() error
 	Reboot() error

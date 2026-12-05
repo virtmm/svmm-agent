@@ -522,3 +522,57 @@ func TestDeleteVMCommand(t *testing.T) {
 		t.Fatalf("unknown vm: %+v", out)
 	}
 }
+
+func (m *mock) Volumes(_ context.Context, pool string) (*agentv1.PoolVolumes, error) {
+	m.calls = append(m.calls, "volumes:"+pool)
+	return &agentv1.PoolVolumes{Pool: pool}, m.err
+}
+
+func (m *mock) DeleteVolume(_ context.Context, pool, name string) error {
+	m.calls = append(m.calls, "delvol:"+pool+"/"+name)
+	return m.err
+}
+
+func (m *mock) ChangeMedia(_ context.Context, uuid, target, path string) error {
+	m.calls = append(m.calls, "media:"+uuid+":"+target+":"+path)
+	return m.err
+}
+
+func TestVolumeAndMediaCommands(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+	ctx := context.Background()
+
+	lv, _ := events.NewListVolumes("images", now)
+	if out := h.Handle(ctx, lv); out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.Volumes != "images" || out.Resources {
+		t.Fatalf("list: %+v", out)
+	}
+	bad, _ := events.NewListVolumes("", now)
+	if out := h.Handle(ctx, bad); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.Volumes != "" {
+		t.Fatalf("list without pool: %+v", out)
+	}
+
+	dv, _ := events.NewDeleteVolume("images", "a.qcow2", now)
+	if out := h.Handle(ctx, dv); out.Volumes != "images" || !out.Resources || m.calls[len(m.calls)-1] != "delvol:images/a.qcow2" {
+		t.Fatalf("delete: %+v %v", out, m.calls)
+	}
+	m.err = hypervisor.ErrInvalidState
+	if out := h.Handle(ctx, dv); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_STATE || out.Volumes != "" || out.Resources {
+		t.Fatalf("delete in use: %+v", out)
+	}
+	m.err = nil
+
+	cm, _ := events.NewChangeMedia("vm-1", "sda", "/i/a.iso", now)
+	if out := h.Handle(ctx, cm); out.ChangedVM != "vm-1" || m.calls[len(m.calls)-1] != "media:vm-1:sda:/i/a.iso" {
+		t.Fatalf("media: %+v %v", out, m.calls)
+	}
+	eject, _ := events.NewChangeMedia("vm-1", "sda", "", now)
+	if out := h.Handle(ctx, eject); out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("eject: %+v", out)
+	}
+	noDrive, _ := events.NewChangeMedia("vm-1", "", "", now)
+	if out := h.Handle(ctx, noDrive); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS {
+		t.Fatalf("no drive: %+v", out)
+	}
+}

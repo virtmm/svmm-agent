@@ -345,6 +345,13 @@ func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, o
 	switch {
 	case outcome.Refresh:
 		return a.announce(ctx, out)
+	case outcome.Volumes != "":
+		if outcome.Resources {
+			if err := a.reportResources(ctx, out); err != nil {
+				return err
+			}
+		}
+		return a.reportVolumes(ctx, out, outcome.Volumes)
 	case outcome.Resources:
 		return a.reportResources(ctx, out)
 	case outcome.RemovedVM != "":
@@ -378,6 +385,21 @@ func (a *Agent) reportVM(ctx context.Context, out *sender, uuid string) error {
 	}
 	vm.Change = agentv1.Vm_CHANGE_MODIFIED
 	ev, err := events.NewVM(a.Source(), vm, time.Now())
+	if err != nil {
+		return err
+	}
+	return out.send(ev)
+}
+
+// reportVolumes sends the volumes of one pool. A pool that cannot be read is logged; only a
+// lost stream is an error.
+func (a *Agent) reportVolumes(ctx context.Context, out *sender, pool string) error {
+	vols, err := a.hypervis.Volumes(ctx, pool)
+	if err != nil {
+		a.opts.Logger.Warn("cannot read volumes", zap.String("pool", pool), zap.Error(err))
+		return nil
+	}
+	ev, err := events.NewPoolVolumes(a.Source(), vols, time.Now())
 	if err != nil {
 		return err
 	}

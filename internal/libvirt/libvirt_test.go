@@ -19,6 +19,7 @@ type fakeDomain struct {
 	xml        string
 	configXML  string
 	undefined  *int
+	conn       *fakeConn
 	state      lv.DomainState
 	created    *int
 	shutdown   *int
@@ -49,6 +50,13 @@ func (d fakeDomain) OpenConsole() (io.ReadWriteCloser, error) {
 	c, _ := net.Pipe()
 	return c, nil
 }
+func (d fakeDomain) UpdateDevice(xml string, live bool) error {
+	if d.conn != nil {
+		d.conn.updates = append(d.conn.updates, xml)
+		d.conn.updateLive = append(d.conn.updateLive, live)
+	}
+	return nil
+}
 func (d fakeDomain) Undefine() error {
 	if d.undefined != nil {
 		*d.undefined++
@@ -76,6 +84,10 @@ type fakeConn struct {
 	nets map[string]*fakeNet
 
 	undefined      int
+	poolVols       map[string][]libvirt.VolumeInfo
+	volumeErr2     error
+	updates        []string
+	updateLive     []bool
 	others         []fakeDomain
 	removedByPath  []string
 	removeByPathOf map[string]error
@@ -120,6 +132,7 @@ func (c *fakeConn) domain() fakeDomain {
 	d.created, d.shutdown, d.destroyed = &c.created, &c.shutdown, &c.destr
 	d.rebooted, d.suspended, d.resumed = &c.rebooted, &c.suspended, &c.resumed
 	d.undefined = &c.undefined
+	d.conn = c
 	return d
 }
 

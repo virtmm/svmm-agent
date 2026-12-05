@@ -546,3 +546,29 @@ func TestDeleteVMTellsTheServerTheVMIsGone(t *testing.T) {
 		t.Fatal("the VM is still there")
 	}
 }
+
+func TestListVolumesAnswersThenReportsThePool(t *testing.T) {
+	srv := newCmdServer()
+	runAgent(t, srv, agent.Options{Hypervisor: fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1"})})
+	expectReport(t, srv.got, 0)
+	nextEvent(t, srv.got) // heartbeat
+
+	list, _ := events.NewListVolumes("iso", time.Now())
+	srv.cmds <- list
+	if res := nextResult(t, srv.got, list.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("result = %v", res)
+	}
+	vols, err := events.ParsePoolVolumes(nextEvent(t, srv.got))
+	if err != nil || vols.GetPool() != "iso" || len(vols.GetVolumes()) != 2 {
+		t.Fatalf("volumes = %v, %v", vols, err)
+	}
+
+	del, _ := events.NewDeleteVolume("iso", "debian.iso", time.Now())
+	srv.cmds <- del
+	nextResult(t, srv.got, del.GetId())
+	nextEvent(t, srv.got) // the resources report that follows a change
+	vols, err = events.ParsePoolVolumes(nextEvent(t, srv.got))
+	if err != nil || len(vols.GetVolumes()) != 1 || vols.GetVolumes()[0].GetName() != "fedora.iso" {
+		t.Fatalf("after delete = %v, %v", vols, err)
+	}
+}

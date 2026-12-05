@@ -27,6 +27,8 @@ type Outcome struct {
 	Result    *agentv1.CommandResult
 	// ChangedVM is the UUID of a VM whose state may have changed (report it).
 	ChangedVM string
+	// Volumes is a storage pool whose volumes should be reported (after listing or deleting).
+	Volumes string
 	// RemovedVM is the UUID of a VM that no longer exists (tell the server).
 	RemovedVM string
 	// Console, when set, is a console tunnel to open once the result is sent.
@@ -68,7 +70,8 @@ func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 	switch ev.GetType() {
 	case events.TypePing, events.TypeStartVM, events.TypeStopVM, events.TypeFullRefresh,
 		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole,
-		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction, events.TypeDeleteVM:
+		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction, events.TypeDeleteVM,
+		events.TypeListVolumes, events.TypeDeleteVolume, events.TypeChangeMedia:
 		return true
 	}
 	return false
@@ -100,6 +103,13 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.ChangedVM = h.defineVM(ctx, ev)
 	case events.TypeCreateVM:
 		out.Result, out.ChangedVM = h.createVM(ctx, ev)
+	case events.TypeListVolumes:
+		out.Result, out.Volumes = h.listVolumes(ev)
+	case events.TypeDeleteVolume:
+		out.Result, out.Volumes = h.deleteVolume(ctx, ev)
+		out.Resources = out.Volumes != ""
+	case events.TypeChangeMedia:
+		out.Result, out.ChangedVM = h.changeMedia(ctx, ev)
 	case events.TypeDeleteVM:
 		out.Result, out.RemovedVM = h.deleteVM(ctx, ev)
 	case events.TypeCreateNetwork:
@@ -141,6 +151,37 @@ func (h *Handler) stop(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agen
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "stop_vm needs a vm_uuid"), ""
 	}
 	if err := h.hv.StopVM(ctx, cmd.GetVmUuid(), cmd.GetForce()); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetVmUuid()
+}
+
+// listVolumes accepts a request for the volumes of a pool; the agent sends them after the result.
+func (h *Handler) listVolumes(ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseListVolumes(ev)
+	if err != nil || cmd.GetPool() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "list_volumes needs a pool"), ""
+	}
+	return success(), cmd.GetPool()
+}
+
+func (h *Handler) deleteVolume(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseDeleteVolume(ev)
+	if err != nil || cmd.GetPool() == "" || cmd.GetName() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "delete_volume needs a pool and a volume name"), ""
+	}
+	if err := h.hv.DeleteVolume(ctx, cmd.GetPool(), cmd.GetName()); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetPool()
+}
+
+func (h *Handler) changeMedia(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseChangeMedia(ev)
+	if err != nil || cmd.GetVmUuid() == "" || cmd.GetTarget() == "" {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_media needs a vm_uuid and a drive"), ""
+	}
+	if err := h.hv.ChangeMedia(ctx, cmd.GetVmUuid(), cmd.GetTarget(), cmd.GetPath()); err != nil {
 		return fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()

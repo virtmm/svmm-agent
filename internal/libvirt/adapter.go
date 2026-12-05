@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"sync"
 
 	lv "libvirt.org/go/libvirt"
@@ -66,6 +67,13 @@ func (d *realDomain) ConfigXML() (string, error)    { return d.GetXMLDesc(lv.DOM
 func (d *realDomain) Create() error                 { return d.Domain.Create() }
 func (d *realDomain) Shutdown() error               { return d.Domain.Shutdown() }
 func (d *realDomain) Destroy() error                { return d.Domain.Destroy() }
+func (d *realDomain) UpdateDevice(xml string, live bool) error {
+	flags := lv.DOMAIN_DEVICE_MODIFY_CONFIG
+	if live {
+		flags |= lv.DOMAIN_DEVICE_MODIFY_LIVE
+	}
+	return d.UpdateDeviceFlags(xml, flags)
+}
 func (d *realDomain) Undefine() error {
 	return d.UndefineFlags(lv.DOMAIN_UNDEFINE_MANAGED_SAVE | lv.DOMAIN_UNDEFINE_SNAPSHOTS_METADATA | lv.DOMAIN_UNDEFINE_NVRAM)
 }
@@ -157,7 +165,49 @@ func (c *realConn) CreateVolume(pool, name, format string, capacity uint64) (str
 	return vol.GetPath()
 }
 
+func (c *realConn) ListVolumes(pool string, limit int) ([]VolumeInfo, bool, error) {
+	p, err := c.LookupStoragePoolByName(pool)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = p.Free() }()
+	vols, err := p.ListAllStorageVolumes(0)
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]VolumeInfo, 0, len(vols))
+	for i := range vols {
+		v := &vols[i]
+		info := VolumeInfo{}
+		info.Name, _ = v.GetName()
+		info.Path, _ = v.GetPath()
+		if st, err := v.GetInfo(); err == nil {
+			info.Capacity, info.Allocation = st.Capacity, st.Allocation
+		}
+		if desc, err := v.GetXMLDesc(0); err == nil {
+			info.Format = volumeFormat(desc)
+		}
+		_ = v.Free()
+		out = append(out, info)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	if limit > 0 && len(out) > limit {
+		return out[:limit], true, nil
+	}
+	return out, false, nil
+}
+
+// volumeFormat reads <target><format type=...> from a volume's XML.
+func volumeFormat(desc string) string {
+	var doc struct {
+		Format string `xml:"target>format>type,attr"`
+	}
+	_ = xml.Unmarshal([]byte(desc), &doc)
+	return doc.Format
+}
+
 func (c *realConn) DeleteVolumeByPath(path string) error {
+
 	vol, err := c.LookupStorageVolByPath(path)
 	if err != nil {
 		return err

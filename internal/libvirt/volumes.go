@@ -1,0 +1,188 @@
+package libvirt
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"strings"
+
+	lv "libvirt.org/go/libvirt"
+
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
+)
+
+// VolumeInfo describes one volume of a storage pool.
+type VolumeInfo struct {
+	Name, Path, Format   string
+	Capacity, Allocation uint64
+}
+
+// MaxVolumes is how many volumes of one pool are reported; the report says when there were more.
+const MaxVolumes = 500
+
+// isNoStorage tells a pool or volume that does not exist from any other failure.
+func isNoStorage(err error) bool {
+	var lerr lv.Error
+	return errors.As(err, &lerr) && (lerr.Code == lv.ERR_NO_STORAGE_POOL || lerr.Code == lv.ERR_NO_STORAGE_VOL)
+}
+
+// Volumes lists the volumes of a pool, at most MaxVolumes, ordered by name.
+func (h *Hypervisor) Volumes(_ context.Context, pool string) (*agentv1.PoolVolumes, error) {
+	c, err := h.connection()
+	if err != nil {
+		return nil, err
+	}
+	vols, truncated, err := c.ListVolumes(pool, MaxVolumes)
+	if err != nil {
+		if isNoStorage(err) {
+			return nil, hypervisor.ErrNotFound
+		}
+		return nil, err
+	}
+	out := &agentv1.PoolVolumes{Pool: pool, Truncated: truncated}
+	for _, v := range vols {
+		out.Volumes = append(out.Volumes, &agentv1.PoolVolumes_Volume{
+			Name: v.Name, Path: v.Path, Format: v.Format,
+			CapacityBytes: v.Capacity, AllocationBytes: v.Allocation,
+		})
+	}
+	return out, nil
+}
+
+// DeleteVolume deletes a volume that no VM of this host uses as a disk. A volume in use gives
+// ErrInvalidState, naming the VM.
+func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
+	c, err := h.connection()
+	if err != nil {
+		return err
+	}
+	vols, _, err := c.ListVolumes(pool, 0)
+	if err != nil {
+		if isNoStorage(err) {
+			return hypervisor.ErrNotFound
+		}
+		return err
+	}
+	var path string
+	found := false
+	for _, v := range vols {
+		if v.Name == name {
+			path, found = v.Path, true
+		}
+	}
+	if !found {
+		return hypervisor.ErrNotFound
+	}
+	if vm := vmUsing(c, path); vm != "" {
+		return fmt.Errorf("%w: the volume is a disk of %s", hypervisor.ErrInvalidState, vm)
+	}
+	if err := c.DeleteVolume(pool, name); err != nil {
+		if isNoStorage(err) {
+			return hypervisor.ErrNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+// vmUsing is the name of a VM that has path as a disk or CD-ROM image, or "".
+func vmUsing(c Conn, path string) string {
+	doms, err := c.ListDomains()
+	if err != nil {
+		return ""
+	}
+	user := ""
+	for _, d := range doms {
+		cfg, xerr := d.ConfigXML()
+		name, _ := d.Name()
+		_ = d.Free()
+		if xerr != nil || user != "" {
+			continue
+		}
+		if dks, err := disks(cfg); err == nil {
+			for _, dk := range dks {
+				if dk.Source.File == path {
+					user = name
+				}
+			}
+		}
+	}
+	return user
+}
+
+// ChangeMedia inserts the image at path in the CD-ROM drive target of a VM, or ejects it when
+// path is empty. It applies to the running VM and to the saved definition.
+func (h *Hypervisor) ChangeMedia(_ context.Context, uuid, target, path string) error {
+	if path != "" && (!strings.HasPrefix(path, "/") || strings.ContainsAny(path, "\x00\n")) {
+		return fmt.Errorf("%w: the image needs an absolute path", hypervisor.ErrInvalidState)
+	}
+	return h.withDomain(uuid, func(d Domain) error {
+		cfg, err := d.ConfigXML()
+		if err != nil {
+			return err
+		}
+		dk, ok := cdrom(cfg, target)
+		if !ok {
+			return fmt.Errorf("%w: the VM has no CD-ROM drive %q", hypervisor.ErrNotFound, target)
+		}
+		return d.UpdateDevice(mediaXML(dk, path), active(d))
+	})
+}
+
+// cdromDisk is the part of a CD-ROM <disk> the new description keeps.
+type cdromDisk struct {
+	Bus string
+	Dev string
+}
+
+func cdrom(domainXML, target string) (cdromDisk, bool) {
+	var doc struct {
+		Disks []struct {
+			Device string `xml:"device,attr"`
+			Target struct {
+				Dev string `xml:"dev,attr"`
+				Bus string `xml:"bus,attr"`
+			} `xml:"target"`
+		} `xml:"devices>disk"`
+	}
+	if err := xml.Unmarshal([]byte(domainXML), &doc); err != nil {
+		return cdromDisk{}, false
+	}
+	for _, d := range doc.Disks {
+		if d.Device == "cdrom" && d.Target.Dev == target {
+			return cdromDisk{Bus: d.Target.Bus, Dev: d.Target.Dev}, true
+		}
+	}
+	return cdromDisk{}, false
+}
+
+// mediaXML describes the drive with the image (or without one, to eject).
+func mediaXML(dk cdromDisk, path string) string {
+	type source struct {
+		File string `xml:"file,attr"`
+	}
+	type driver struct {
+		Name string `xml:"name,attr"`
+		Type string `xml:"type,attr"`
+	}
+	type target struct {
+		Dev string `xml:"dev,attr"`
+		Bus string `xml:"bus,attr,omitempty"`
+	}
+	disk := struct {
+		XMLName  xml.Name `xml:"disk"`
+		Type     string   `xml:"type,attr"`
+		Device   string   `xml:"device,attr"`
+		Driver   driver   `xml:"driver"`
+		Source   *source  `xml:"source,omitempty"`
+		Target   target   `xml:"target"`
+		ReadOnly struct{} `xml:"readonly"`
+	}{Type: "file", Device: "cdrom", Driver: driver{Name: "qemu", Type: "raw"}, Target: target{Dev: dk.Dev, Bus: dk.Bus}}
+	if path != "" {
+		disk.Source = &source{File: path}
+	}
+	out, _ := xml.Marshal(disk)
+	return string(out)
+}

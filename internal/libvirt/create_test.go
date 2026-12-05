@@ -202,3 +202,17 @@ func (c *fakeConn) DeleteVolumeByPath(path string) error {
 	c.removedByPath = append(c.removedByPath, path)
 	return nil
 }
+
+func (c *fakeConn) ListVolumes(pool string, limit int) ([]libvirt.VolumeInfo, bool, error) {
+	if c.volumeErr2 != nil {
+		return nil, false, c.volumeErr2
+	}
+	vols, ok := c.poolVols[pool]
+	if !ok {
+		return nil, false, lv.Error{Code: lv.ERR_NO_STORAGE_POOL}
+	}
+	if limit > 0 && len(vols) > limit {
+		return vols[:limit], true, nil
+	}
+	return vols, false, nil
+}

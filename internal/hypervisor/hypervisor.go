@@ -76,6 +76,15 @@ type Hypervisor interface {
 	// NetworkAction starts, stops or deletes a virtual network, or sets its autostart.
 	// ErrNotFound for an unknown network; ErrInvalidState for deleting an active one.
 	NetworkAction(ctx context.Context, name string, action agentv1.NetworkActionCommand_Action) error
+	// Volumes lists the volumes of a storage pool (at most a limit; the report says when
+	// there were more). ErrNotFound for an unknown pool.
+	Volumes(ctx context.Context, pool string) (*agentv1.PoolVolumes, error)
+	// DeleteVolume deletes a volume no VM of the host uses. ErrNotFound for an unknown pool
+	// or volume, ErrInvalidState for one that is a VM's disk.
+	DeleteVolume(ctx context.Context, pool, name string) error
+	// ChangeMedia inserts the image at path in a VM's CD-ROM drive, or ejects it when path is
+	// empty, in the running VM and the saved definition. ErrNotFound for an unknown VM or drive.
+	ChangeMedia(ctx context.Context, uuid, target, path string) error
 	// DeleteVM destroys the VM when it runs and removes its definition (NVRAM, snapshot
 	// metadata and managed save included). With removeStorage it also deletes the file
 	// disks the VM owns, never a CD-ROM, a read-only or shareable image, or one another VM
@@ -134,6 +143,13 @@ func (Unsupported) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
 }
 func (Unsupported) Resources(context.Context) (*agentv1.HostResources, error) {
 	return nil, ErrUnsupported
+}
+func (Unsupported) Volumes(context.Context, string) (*agentv1.PoolVolumes, error) {
+	return nil, ErrUnsupported
+}
+func (Unsupported) DeleteVolume(context.Context, string, string) error { return ErrUnsupported }
+func (Unsupported) ChangeMedia(context.Context, string, string, string) error {
+	return ErrUnsupported
 }
 func (Unsupported) DeleteVM(context.Context, string, bool, []string) (Deleted, error) {
 	return Deleted{}, ErrUnsupported

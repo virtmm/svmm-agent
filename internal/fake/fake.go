@@ -45,13 +45,15 @@ type Hypervisor struct {
 	usage map[string]*usageState
 	// nets are the virtual networks, in the order they were made.
 	nets []*agentv1.HostResources_Network
+	// volumes are the volumes of each pool.
+	volumes map[string][]*agentv1.PoolVolumes_Volume
 }
 
 var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
 
 // New creates the fake machine: every third VM starts shut off, the rest run.
 func New(cfg Config) *Hypervisor {
-	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}}
+	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}, volumes: fakeVolumes()}
 	h.nets = []*agentv1.HostResources_Network{
 		{
 			Name: "default", Uuid: cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
@@ -505,6 +507,63 @@ func (h *Hypervisor) NetworkAction(_ context.Context, name string, action agentv
 		n.Autostart = false
 	default:
 		return hypervisor.ErrUnsupported
+	}
+	return nil
+}
+
+// fakeVolumes are the volumes the fake pools start with; deleting one removes it for good.
+func fakeVolumes() map[string][]*agentv1.PoolVolumes_Volume {
+	const gib = 1 << 30
+	return map[string][]*agentv1.PoolVolumes_Volume{
+		"default": {
+			{Name: "orphan.qcow2", Path: "/var/lib/libvirt/images/orphan.qcow2", Format: "qcow2", CapacityBytes: 10 * gib, AllocationBytes: gib},
+			{Name: "scratch.raw", Path: "/var/lib/libvirt/images/scratch.raw", Format: "raw", CapacityBytes: 5 * gib, AllocationBytes: 5 * gib},
+		},
+		"iso": {
+			{Name: "debian.iso", Path: "/isos/debian.iso", Format: "iso", CapacityBytes: 650 << 20, AllocationBytes: 650 << 20},
+			{Name: "fedora.iso", Path: "/isos/fedora.iso", Format: "iso", CapacityBytes: 2 * gib, AllocationBytes: 2 * gib},
+		},
+	}
+}
+
+// Volumes lists the volumes of a fake pool.
+func (h *Hypervisor) Volumes(_ context.Context, pool string) (*agentv1.PoolVolumes, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	vols, ok := h.volumes[pool]
+	if !ok {
+		return nil, hypervisor.ErrNotFound
+	}
+	out := &agentv1.PoolVolumes{Pool: pool}
+	for _, v := range vols {
+		out.Volumes = append(out.Volumes, proto.Clone(v).(*agentv1.PoolVolumes_Volume))
+	}
+	return out, nil
+}
+
+// DeleteVolume removes a fake volume.
+func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	vols, ok := h.volumes[pool]
+	if !ok {
+		return hypervisor.ErrNotFound
+	}
+	for i, v := range vols {
+		if v.GetName() == name {
+			h.volumes[pool] = append(vols[:i:i], vols[i+1:]...)
+			return nil
+		}
+	}
+	return hypervisor.ErrNotFound
+}
+
+// ChangeMedia accepts the change for a VM that exists; the fake VMs have no drives to show it.
+func (h *Hypervisor) ChangeMedia(_ context.Context, uuid, _, _ string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.vms[uuid]; !ok {
+		return hypervisor.ErrNotFound
 	}
 	return nil
 }
