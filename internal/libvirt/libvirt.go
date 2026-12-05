@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"os/user"
 	"runtime"
 	"sort"
@@ -120,6 +119,9 @@ type Hypervisor struct {
 	// findTool locates a helper program on the host (exec.LookPath).
 	findTool func(string) (string, error)
 
+	// runTool runs a helper program and returns its output.
+	runTool func(path string, args ...string) ([]byte, error)
+
 	// readFile reads host files such as /etc/os-release (os.ReadFile).
 	readFile readFunc
 
@@ -135,7 +137,7 @@ func New(uri string, dial Dialer) *Hypervisor {
 	if dial == nil {
 		dial = Dial
 	}
-	return &Hypervisor{uri: uri, dial: dial, findTool: exec.LookPath, readFile: os.ReadFile}
+	return &Hypervisor{uri: uri, dial: dial, findTool: lookTool, runTool: runTool, readFile: os.ReadFile}
 }
 
 // DefaultURI is the libvirt URI used when none is configured: the per-user
@@ -231,6 +233,11 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 
 // SetToolFinder replaces how helper tools are looked up on the host (default
 // exec.LookPath). For tests.
+// SetToolRunner replaces how helper programs are run (default exec.Command). For tests.
+func (h *Hypervisor) SetToolRunner(run func(path string, args ...string) ([]byte, error)) {
+	h.runTool = run
+}
+
 // SetFileReader replaces how host files are read (default os.ReadFile). For tests.
 func (h *Hypervisor) SetFileReader(read func(string) ([]byte, error)) { h.readFile = read }
 
@@ -261,6 +268,7 @@ func (h *Hypervisor) capabilities(c Conn, caps string) *agentv1.HostCapabilities
 	out.Domain, out.DomainError = guestCapabilities(c, caps)
 	out.Guests, out.GuestMachines = allGuestCapabilities(c, caps)
 	out.TunedProfile = tunedProfile(h.readFile)
+	out.ImageFormats = h.imageFormats()
 	for _, tool := range tools {
 		if _, err := h.findTool(tool); err == nil {
 			out.AvailableTools = append(out.AvailableTools, tool)

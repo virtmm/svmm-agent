@@ -131,12 +131,17 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 			GuestArchitectures:     []string{"aarch64", "x86_64"},
 			AvailableTools:         []string{"qemu-img", "swtpm"},
 			TunedProfile:           "virtual-host",
+			ImageFormats:           []string{"raw", "qcow2", "vmdk"},
 			Domain: &agentv1.DomainCapabilities{
 				Arch: "x86_64", Machine: "q35", MaxVcpus: 255, Uefi: true,
 				FirmwareValues: []string{"bios", "efi"}, CpuHostModel: "Fake-CPU",
 				CpuModels:    []string{"Fake-CPU", "Fake-CPU-v2"},
 				DiskBusTypes: []string{"virtio", "sata", "scsi", "usb"},
-				Vnc:          true, Tpm: true, DiskSnapshot: true, ExternalSnapshot: true,
+				DiskDevices:  []string{"disk", "cdrom", "floppy", "lun"},
+				DiskModels:   []string{"virtio", "virtio-transitional", "virtio-non-transitional"},
+				Filesystem:   proto.Bool(true), FilesystemDrivers: []string{"path", "virtiofs"},
+				MemoryBackingSources: []string{"file", "anonymous", "memfd"},
+				Vnc:                  true, Tpm: true, DiskSnapshot: true, ExternalSnapshot: true,
 			},
 		},
 	}, nil

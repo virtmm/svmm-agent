@@ -52,6 +52,15 @@ func domainCapabilities(domcaps, caps, arch string) (*agentv1.DomainCapabilities
 	if d := dc.Devices; d != nil {
 		if d.Disk != nil {
 			out.DiskBusTypes = enumValues(d.Disk.Enums, "bus")
+			out.DiskDevices = enumValues(d.Disk.Enums, "diskDevice")
+			out.DiskModels = enumValues(d.Disk.Enums, "model")
+		}
+		if d.FileSystem != nil {
+			supported := d.FileSystem.Supported == "yes"
+			out.Filesystem = &supported
+			if supported {
+				out.FilesystemDrivers = enumValues(d.FileSystem.Enums, "driverType")
+			}
 		}
 		if d.Graphics != nil {
 			types := enumValues(d.Graphics.Enums, "type")
@@ -67,6 +76,9 @@ func domainCapabilities(domcaps, caps, arch string) (*agentv1.DomainCapabilities
 		if d.Interface != nil {
 			out.InterfaceBackends = enumValues(d.Interface.Enums, "backendType")
 		}
+	}
+	if mb := dc.MemoryBacking; mb != nil && mb.Supported == "yes" {
+		out.MemoryBackingSources = enumValues(mb.Enums, "sourceType")
 	}
 	out.DiskSnapshot, out.ExternalSnapshot = snapshotFeatures(caps, out.Arch)
 	return out, nil

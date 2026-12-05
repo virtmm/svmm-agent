@@ -3,6 +3,7 @@ package libvirt_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -15,7 +16,9 @@ const domcapsXML = `<domainCapabilities><path>/usr/bin/qemu-system-x86_64</path>
 <loader supported='yes'><value>/usr/share/OVMF/OVMF_CODE.fd</value></loader></os>
 <cpu><mode name='host-model' supported='yes'><model fallback='forbid'>Skylake-Client</model></mode>
 <mode name='custom' supported='yes'><model usable='yes'>Skylake-Client</model><model usable='no'>Cascadelake</model><model usable='unknown'>Nehalem</model></mode></cpu>
-<devices><disk supported='yes'><enum name='bus'><value>virtio</value><value>sata</value></enum></disk>
+<memoryBacking supported='yes'><enum name='sourceType'><value>file</value><value>anonymous</value><value>memfd</value></enum></memoryBacking>
+<devices><disk supported='yes'><enum name='diskDevice'><value>disk</value><value>cdrom</value><value>lun</value></enum><enum name='bus'><value>virtio</value><value>sata</value></enum><enum name='model'><value>virtio</value><value>virtio-transitional</value></enum></disk>
+<filesystem supported='yes'><enum name='driverType'><value>path</value><value>virtiofs</value></enum></filesystem>
 <graphics supported='yes'><enum name='type'><value>vnc</value><value>spice</value></enum></graphics>
 <tpm supported='yes'><enum name='model'><value>tpm-tis</value></enum></tpm>
 <interface supported='yes'><enum name='backendType'><value>passt</value></enum></interface></devices></domainCapabilities>`
@@ -167,5 +170,79 @@ func TestRegistrationReportsEveryGuestArchitectureAndMachine(t *testing.T) {
 	if asked[[2]string{"x86_64", "pc-q35-9.0"}] || !asked[[2]string{"x86_64", "q35"}] || !asked[[2]string{"aarch64", "virt"}] ||
 		len(caps.GetGuests()) != 2 {
 		t.Fatalf("guests = %v (asked %v)", caps.GetGuests(), c.asked)
+	}
+}
+
+func TestDomainCapabilitiesDescribeDisksAndSharedDirectories(t *testing.T) {
+	reg, err := hvWith(capsConn{domcaps: domcapsXML}).Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := reg.GetCapabilities().GetDomain()
+	if got := d.GetDiskDevices(); len(got) != 3 || got[2] != "lun" {
+		t.Fatalf("disk devices = %v", got)
+	}
+	if got := d.GetDiskModels(); len(got) != 2 || got[0] != "virtio" {
+		t.Fatalf("disk models = %v", got)
+	}
+	if d.Filesystem == nil || !d.GetFilesystem() {
+		t.Fatalf("filesystem = %v", d.Filesystem)
+	}
+	if got := d.GetFilesystemDrivers(); len(got) != 2 || got[1] != "virtiofs" {
+		t.Fatalf("drivers = %v", got)
+	}
+	if got := d.GetMemoryBackingSources(); len(got) != 3 || got[2] != "memfd" {
+		t.Fatalf("memory backing = %v", got)
+	}
+}
+
+func TestSharedDirectoriesAreUnsupportedOrUnknown(t *testing.T) {
+	// libvirt says the hypervisor cannot share directories: reported as false, not absent.
+	no := strings.Replace(domcapsXML, `<filesystem supported='yes'>`, `<filesystem supported='no'>`, 1)
+	reg, err := hvWith(capsConn{domcaps: no}).Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := reg.GetCapabilities().GetDomain()
+	if d.Filesystem == nil || d.GetFilesystem() || len(d.GetFilesystemDrivers()) != 0 {
+		t.Fatalf("unsupported: %v", d)
+	}
+
+	// An older libvirt has no <filesystem> element: the answer is absent, not "no".
+	start := strings.Index(domcapsXML, "<filesystem")
+	end := strings.Index(domcapsXML, "</filesystem>") + len("</filesystem>")
+	reg, err = hvWith(capsConn{domcaps: domcapsXML[:start] + domcapsXML[end:]}).Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := reg.GetCapabilities().GetDomain(); d.Filesystem != nil {
+		t.Fatalf("an unsaid answer must stay absent: %v", d.Filesystem)
+	}
+}
+
+func TestRegistrationReportsImageFormats(t *testing.T) {
+	hv := hvWith(capsConn{domcaps: domcapsXML})
+	hv.SetToolFinder(func(name string) (string, error) { return "/usr/bin/" + name, nil })
+	hv.SetToolRunner(func(path string, args ...string) ([]byte, error) {
+		if path != "/usr/bin/qemu-img" {
+			t.Fatalf("ran %s", path)
+		}
+		return []byte("qemu-img version 9.1\nUsage: qemu-img ...\nSupported formats: blkdebug blkreplay vmdk qcow2 luks raw vpc vhdx file\n"), nil
+	})
+	reg, err := hv.Registration(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"raw", "qcow2", "vhdx", "vmdk", "vpc"}
+	if got := reg.GetCapabilities().GetImageFormats(); !slices.Equal(got, want) {
+		t.Fatalf("formats = %v, want %v", got, want)
+	}
+
+	// No qemu-img, no formats.
+	hv = hvWith(capsConn{domcaps: domcapsXML})
+	hv.SetToolFinder(func(string) (string, error) { return "", errors.New("not found") })
+	reg, _ = hv.Registration(context.Background())
+	if got := reg.GetCapabilities().GetImageFormats(); len(got) != 0 {
+		t.Fatalf("formats = %v", got)
 	}
 }
