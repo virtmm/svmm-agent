@@ -119,8 +119,35 @@ func pool(p PoolInfo) *agentv1.HostResources_StoragePool {
 		return out
 	}
 	out.Type = def.Type
+	out.Source = poolSource(def)
 	if def.Target != nil {
 		out.Path = def.Target.Path
 	}
 	return out
+}
+
+// poolSource is where the data of a pool comes from: host:/dir for NFS, host/iqn for iSCSI, the
+// volume group for LVM; empty for a plain directory.
+func poolSource(def libvirtxml.StoragePool) string {
+	s := def.Source
+	if s == nil {
+		return ""
+	}
+	host := ""
+	if len(s.Host) > 0 {
+		host = s.Host[0].Name
+	}
+	switch {
+	case host != "" && s.Dir != nil:
+		return host + ":" + s.Dir.Path
+	case host != "" && len(s.Device) > 0:
+		return host + "/" + s.Device[0].Path
+	case host != "":
+		return host
+	case s.Name != "":
+		return s.Name
+	case s.Dir != nil:
+		return s.Dir.Path
+	}
+	return ""
 }

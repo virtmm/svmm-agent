@@ -494,3 +494,108 @@ func (d *realDomain) InterfaceAddresses(source string) ([]GuestInterface, error)
 	}
 	return out, nil
 }
+
+func (d *realDomain) BlockResize(path string, size uint64) error {
+	return d.Domain.BlockResize(path, size, lv.DOMAIN_BLOCK_RESIZE_BYTES)
+}
+
+func (c *realConn) CreateBackedVolume(pool, name, format string, capacity uint64, backing string) (string, error) {
+	p, err := c.LookupStoragePoolByName(pool)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = p.Free() }()
+	back, err := p.LookupStorageVolByName(backing)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = back.Free() }()
+	backPath, err := back.GetPath()
+	if err != nil {
+		return "", err
+	}
+	desc, err := back.GetXMLDesc(0)
+	if err != nil {
+		return "", err
+	}
+	vol, err := p.StorageVolCreateXML(backedVolumeXML(name, format, capacity, backPath, volumeFormat(desc)), 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = vol.Free() }()
+	return vol.GetPath()
+}
+
+// backedVolumeXML describes a new volume that overlays the image at backing.
+func backedVolumeXML(name, format string, capacity uint64, backing, backingFormat string) string {
+	type fmtAttr struct {
+		Type string `xml:"type,attr"`
+	}
+	vol := struct {
+		XMLName  xml.Name `xml:"volume"`
+		Name     string   `xml:"name"`
+		Capacity struct {
+			Unit  string `xml:"unit,attr"`
+			Value uint64 `xml:",chardata"`
+		} `xml:"capacity"`
+		Target struct {
+			Format fmtAttr `xml:"format"`
+		} `xml:"target"`
+		Backing struct {
+			Path   string  `xml:"path"`
+			Format fmtAttr `xml:"format"`
+		} `xml:"backingStore"`
+	}{Name: name}
+	vol.Capacity.Unit, vol.Capacity.Value = "B", capacity
+	vol.Target.Format.Type = format
+	vol.Backing.Path, vol.Backing.Format.Type = backing, backingFormat
+	out, _ := xml.Marshal(vol)
+	return string(out)
+}
+
+func (c *realConn) ResizeVolume(pool, name string, capacity uint64) error {
+	p, err := c.LookupStoragePoolByName(pool)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = p.Free() }()
+	vol, err := p.LookupStorageVolByName(name)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = vol.Free() }()
+	return vol.Resize(capacity, 0)
+}
+
+func (c *realConn) CloneVolume(pool, name, newPool, newName, format string) (string, error) {
+	src, err := c.LookupStoragePoolByName(pool)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = src.Free() }()
+	dst := src
+	if newPool != pool {
+		if dst, err = c.LookupStoragePoolByName(newPool); err != nil {
+			return "", err
+		}
+		defer func() { _ = dst.Free() }()
+	}
+	if active, err := dst.IsActive(); err == nil && !active {
+		return "", fmt.Errorf("storage pool %q is not active", newPool)
+	}
+	from, err := src.LookupStorageVolByName(name)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = from.Free() }()
+	info, err := from.GetInfo()
+	if err != nil {
+		return "", err
+	}
+	vol, err := dst.StorageVolCreateXMLFrom(volumeXML(newName, format, info.Capacity), from, 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = vol.Free() }()
+	return vol.GetPath()
+}

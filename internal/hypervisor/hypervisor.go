@@ -96,6 +96,12 @@ type Hypervisor interface {
 	// ChangeMedia inserts the image at path in a VM's CD-ROM drive, or ejects it when path is
 	// empty, in the running VM and the saved definition. ErrNotFound for an unknown VM or drive.
 	ChangeMedia(ctx context.Context, uuid, target, path string) error
+	// ChangeDisk adds, edits or removes a disk of a VM; ChangeFilesystem adds or removes a virtiofs
+	// share. ChangeVolume creates, grows or copies a volume of a storage pool and returns the path
+	// of the new volume for create and clone.
+	ChangeDisk(ctx context.Context, cmd *agentv1.ChangeDiskCommand) error
+	ChangeFilesystem(ctx context.Context, cmd *agentv1.ChangeFilesystemCommand) error
+	ChangeVolume(ctx context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error)
 	// DeleteVM destroys the VM when it runs and removes its definition (NVRAM, snapshot
 	// metadata and managed save included). With removeStorage it also deletes the file
 	// disks the VM owns, never a CD-ROM, a read-only or shareable image, or one another VM
@@ -193,4 +199,13 @@ func (Unsupported) PoolAction(context.Context, string, agentv1.PoolActionCommand
 }
 func (Unsupported) ChangeInterface(context.Context, *agentv1.ChangeInterfaceCommand) error {
 	return ErrUnsupported
+}
+func (Unsupported) ChangeDisk(context.Context, *agentv1.ChangeDiskCommand) error {
+	return ErrUnsupported
+}
+func (Unsupported) ChangeFilesystem(context.Context, *agentv1.ChangeFilesystemCommand) error {
+	return ErrUnsupported
+}
+func (Unsupported) ChangeVolume(context.Context, *agentv1.ChangeVolumeCommand) (string, error) {
+	return "", ErrUnsupported
 }

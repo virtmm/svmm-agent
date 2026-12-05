@@ -619,6 +619,7 @@ func (h *Hypervisor) CreatePool(_ context.Context, cmd *agentv1.CreatePoolComman
 	h.extraPools = append(h.extraPools, &agentv1.HostResources_StoragePool{
 		Name: cmd.GetName(), Uuid: fmt.Sprintf("%s-pool-%s", h.cfg.HostUUID, cmd.GetName()),
 		Active: cmd.GetStart(), Persistent: true, Autostart: cmd.GetAutostart(), Type: typ, Path: cmd.GetTargetPath(),
+		Source: fakeSource(cmd),
 	})
 	return nil
 }
@@ -703,4 +704,136 @@ func (h *Hypervisor) Addresses(context.Context) (*agentv1.VmAddresses, error) {
 		}}})
 	}
 	return out, nil
+}
+
+func fakeSource(cmd *agentv1.CreatePoolCommand) string {
+	if cmd.GetType() == agentv1.CreatePoolCommand_TYPE_NETFS {
+		return cmd.GetSourceHost() + ":" + cmd.GetSourceDir()
+	}
+	return ""
+}
+
+// ChangeDisk checks the request and accepts it for a VM that exists; a new volume is added to
+// its pool, so the volume list shows it.
+func (h *Hypervisor) ChangeDisk(_ context.Context, cmd *agentv1.ChangeDiskCommand) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.vms[cmd.GetVmUuid()]; !ok {
+		return hypervisor.ErrNotFound
+	}
+	if err := domainxml.CheckDiskOptions(cmd.GetCache(), cmd.GetDiscard(), cmd.GetIo()); err != nil && cmd.GetOp() == agentv1.ChangeDiskCommand_OP_ADD {
+		return err
+	}
+	switch cmd.GetOp() {
+	case agentv1.ChangeDiskCommand_OP_ADD:
+		if cmd.GetPath() == "" && (cmd.GetPool() == "" || cmd.GetVolume() == "") {
+			return fmt.Errorf("%w: a new disk needs a path, or a pool and a volume", domainxml.ErrInvalidSpec)
+		}
+		if cmd.GetSizeBytes() > 0 && cmd.GetPool() != "" {
+			_, err := h.createVolume(cmd.GetPool(), cmd.GetVolume(), cmp.Or(cmd.GetFormat(), "qcow2"), cmd.GetSizeBytes())
+			return err
+		}
+	case agentv1.ChangeDiskCommand_OP_EDIT, agentv1.ChangeDiskCommand_OP_REMOVE:
+		if !domainxml.ValidDev(cmd.GetTarget()) {
+			return hypervisor.ErrNotFound
+		}
+	}
+	return nil
+}
+
+// ChangeFilesystem checks the request and accepts it for a VM that exists.
+func (h *Hypervisor) ChangeFilesystem(_ context.Context, cmd *agentv1.ChangeFilesystemCommand) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.vms[cmd.GetVmUuid()]; !ok {
+		return hypervisor.ErrNotFound
+	}
+	if cmd.GetOp() == agentv1.ChangeFilesystemCommand_OP_ADD {
+		_, err := domainxml.BuildFilesystem(domainxml.FilesystemShare{Dir: cmd.GetSourceDir(), Tag: cmd.GetTarget(), ReadOnly: cmd.GetReadonly()})
+		return err
+	}
+	if !domainxml.ValidTag(cmd.GetTarget()) {
+		return fmt.Errorf("%w: the mount tag is invalid", domainxml.ErrInvalidSpec)
+	}
+	return nil
+}
+
+// poolPath is the directory the fake pool keeps its volumes in.
+func (h *Hypervisor) poolPath(pool string) (string, bool) {
+	switch pool {
+	case "default":
+		return "/var/lib/libvirt/images", true
+	case "iso":
+		return "/isos", true
+	}
+	if _, p := h.extraPool(pool); p != nil {
+		return p.GetPath(), true
+	}
+	return "", false
+}
+
+func (h *Hypervisor) createVolume(pool, name, format string, capacity uint64) (string, error) {
+	dir, ok := h.poolPath(pool)
+	if !ok {
+		return "", hypervisor.ErrNotFound
+	}
+	if !domainxml.ValidVolumeName(name) || !domainxml.ValidFormat(format) || capacity == 0 {
+		return "", fmt.Errorf("%w: a volume needs a valid name, format and size", domainxml.ErrInvalidSpec)
+	}
+	for _, v := range h.volumes[pool] {
+		if v.GetName() == name {
+			return "", fmt.Errorf("%w: the volume %s already exists in %s", hypervisor.ErrInvalidState, name, pool)
+		}
+	}
+	path := dir + "/" + name
+	h.volumes[pool] = append(h.volumes[pool], &agentv1.PoolVolumes_Volume{Name: name, Path: path, Format: format, CapacityBytes: capacity})
+	return path, nil
+}
+
+// ChangeVolume creates, grows or copies a volume of a fake pool.
+func (h *Hypervisor) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.poolPath(cmd.GetPool()); !ok {
+		return "", hypervisor.ErrNotFound
+	}
+	var src *agentv1.PoolVolumes_Volume
+	for _, v := range h.volumes[cmd.GetPool()] {
+		if v.GetName() == cmd.GetName() {
+			src = v
+		}
+	}
+	switch cmd.GetOp() {
+	case agentv1.ChangeVolumeCommand_OP_CREATE:
+		if cmd.GetBacking() != "" {
+			ok := false
+			for _, v := range h.volumes[cmd.GetPool()] {
+				ok = ok || v.GetName() == cmd.GetBacking()
+			}
+			if !ok || cmp.Or(cmd.GetFormat(), "qcow2") != "qcow2" {
+				return "", fmt.Errorf("%w: the backing volume must exist and the format be qcow2", domainxml.ErrInvalidSpec)
+			}
+		}
+		return h.createVolume(cmd.GetPool(), cmd.GetName(), cmp.Or(cmd.GetFormat(), "qcow2"), cmd.GetCapacityBytes())
+	case agentv1.ChangeVolumeCommand_OP_RESIZE:
+		if src == nil {
+			return "", hypervisor.ErrNotFound
+		}
+		if cmd.GetCapacityBytes() < src.GetCapacityBytes() {
+			return "", fmt.Errorf("%w: a volume cannot shrink", domainxml.ErrInvalidSpec)
+		}
+		src.CapacityBytes = cmd.GetCapacityBytes()
+		return "", nil
+	case agentv1.ChangeVolumeCommand_OP_CLONE:
+		if src == nil {
+			return "", hypervisor.ErrNotFound
+		}
+		newPool := cmp.Or(cmd.GetNewPool(), cmd.GetPool())
+		if _, ok := h.poolPath(newPool); !ok {
+			return "", hypervisor.ErrNotFound
+		}
+		path, err := h.createVolume(newPool, cmd.GetNewName(), cmp.Or(cmd.GetFormat(), src.GetFormat()), src.GetCapacityBytes())
+		return path, err
+	}
+	return "", hypervisor.ErrUnsupported
 }

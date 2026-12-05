@@ -72,7 +72,8 @@ func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 		events.TypeRebootVM, events.TypePauseVM, events.TypeResumeVM, events.TypeOpenConsole,
 		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction, events.TypeDeleteVM,
 		events.TypeCreatePool, events.TypePoolAction, events.TypeChangeInterface,
-		events.TypeListVolumes, events.TypeDeleteVolume, events.TypeChangeMedia:
+		events.TypeListVolumes, events.TypeDeleteVolume, events.TypeChangeMedia,
+		events.TypeChangeDisk, events.TypeChangeFilesystem, events.TypeChangeVolume:
 		return true
 	}
 	return false
@@ -123,6 +124,13 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 		out.Result, out.Resources = h.poolAction(ctx, ev)
 	case events.TypeChangeInterface:
 		out.Result, out.ChangedVM = h.changeInterface(ctx, ev)
+	case events.TypeChangeDisk:
+		out.Result, out.ChangedVM, out.Resources = h.changeDisk(ctx, ev)
+	case events.TypeChangeFilesystem:
+		out.Result, out.ChangedVM = h.changeFilesystem(ctx, ev)
+	case events.TypeChangeVolume:
+		out.Result, out.Volumes = h.changeVolume(ctx, ev)
+		out.Resources = out.Volumes != ""
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:
@@ -414,4 +422,52 @@ func (h *Handler) changeInterface(ctx context.Context, ev *cloudeventsv1.CloudEv
 		return fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()
+}
+
+// changeDisk adds, edits or removes a disk; the changed VM is reported again, and so are the
+// resources when the change made or deleted an image.
+func (h *Handler) changeDisk(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string, bool) {
+	cmd, err := events.ParseChangeDisk(ev)
+	if err != nil || cmd.GetVmUuid() == "" || cmd.GetOp() == agentv1.ChangeDiskCommand_OP_UNSPECIFIED {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_disk needs a vm_uuid and an operation"), "", false
+	}
+	if err := h.hv.ChangeDisk(ctx, cmd); err != nil {
+		return fromError(err), "", false
+	}
+	storage := cmd.GetDeleteImage() || cmd.GetSizeBytes() > 0
+	return success(), cmd.GetVmUuid(), storage
+}
+
+// changeFilesystem adds or removes a virtiofs share; the changed VM is reported again.
+func (h *Handler) changeFilesystem(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseChangeFilesystem(ev)
+	if err != nil || cmd.GetVmUuid() == "" || cmd.GetOp() == agentv1.ChangeFilesystemCommand_OP_UNSPECIFIED {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_filesystem needs a vm_uuid and an operation"), ""
+	}
+	if err := h.hv.ChangeFilesystem(ctx, cmd); err != nil {
+		return fromError(err), ""
+	}
+	return success(), cmd.GetVmUuid()
+}
+
+// changeVolume creates, grows or copies a volume. The result data holds the path of a new
+// volume ({"path": ...}); the volumes of the pool that changed are sent after the result.
+func (h *Handler) changeVolume(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agentv1.CommandResult, string) {
+	cmd, err := events.ParseChangeVolume(ev)
+	if err != nil || cmd.GetPool() == "" || cmd.GetName() == "" || cmd.GetOp() == agentv1.ChangeVolumeCommand_OP_UNSPECIFIED {
+		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_volume needs a pool, a volume name and an operation"), ""
+	}
+	path, err := h.hv.ChangeVolume(ctx, cmd)
+	if err != nil {
+		return fromError(err), ""
+	}
+	res := success()
+	if path != "" {
+		res.Data = map[string]string{"path": path}
+	}
+	pool := cmd.GetPool()
+	if cmd.GetOp() == agentv1.ChangeVolumeCommand_OP_CLONE && cmd.GetNewPool() != "" {
+		pool = cmd.GetNewPool()
+	}
+	return res, pool
 }

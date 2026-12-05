@@ -70,6 +70,13 @@ type Conn interface {
 	DeleteVolumeByPath(path string) error
 	// DeleteVolume removes a volume made by CreateVolume.
 	DeleteVolume(pool, name string) error
+	// CreateBackedVolume makes a qcow2 volume that is a copy-on-write overlay of the volume
+	// backing of the same pool, and returns its path.
+	CreateBackedVolume(pool, name, format string, capacity uint64, backing string) (string, error)
+	// ResizeVolume grows a volume to capacity bytes.
+	ResizeVolume(pool, name string, capacity uint64) error
+	// CloneVolume copies a volume to newName in newPool as format, and returns the path of the copy.
+	CloneVolume(pool, name, newPool, newName, format string) (string, error)
 	IsAlive() (bool, error)
 	Close() error
 }
@@ -93,6 +100,8 @@ type Domain interface {
 	// live is set, in the running VM too.
 	AttachDevice(xml string, live bool) error
 	DetachDevice(xml string, live bool) error
+	// BlockResize grows the disk with the image at path, in the running VM, to size bytes.
+	BlockResize(path string, size uint64) error
 	// Undefine removes the definition with its NVRAM, snapshot metadata and managed save.
 	Undefine() error
 	Reboot() error

@@ -658,3 +658,101 @@ func TestChangeInterfaceCommand(t *testing.T) {
 		t.Fatalf("unknown VM: %+v", out)
 	}
 }
+
+func (m *mock) ChangeDisk(_ context.Context, cmd *agentv1.ChangeDiskCommand) error {
+	m.calls = append(m.calls, "disk:"+cmd.GetVmUuid()+":"+cmd.GetOp().String())
+	return m.err
+}
+
+func (m *mock) ChangeFilesystem(_ context.Context, cmd *agentv1.ChangeFilesystemCommand) error {
+	m.calls = append(m.calls, "fs:"+cmd.GetVmUuid()+":"+cmd.GetOp().String())
+	return m.err
+}
+
+func (m *mock) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error) {
+	m.calls = append(m.calls, "vol:"+cmd.GetPool()+"/"+cmd.GetName()+":"+cmd.GetOp().String())
+	if m.err != nil {
+		return "", m.err
+	}
+	if cmd.GetOp() == agentv1.ChangeVolumeCommand_OP_RESIZE {
+		return "", nil
+	}
+	return "/p/" + cmd.GetName(), nil
+}
+
+func TestChangeDiskAndFilesystemCommands(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+	ctx := context.Background()
+
+	ev, _ := events.NewChangeDisk(&agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_ADD, Pool: "p", Volume: "v", SizeBytes: 5}, now)
+	if !commands.IsCommand(ev) {
+		t.Fatal("change_disk is not a command")
+	}
+	out := h.Handle(ctx, ev)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.ChangedVM != "vm-1" || !out.Resources || m.calls[0] != "disk:vm-1:OP_ADD" {
+		t.Fatalf("out = %+v calls = %v", out, m.calls)
+	}
+	ev, _ = events.NewChangeDisk(&agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_EDIT, Target: "vda"}, now)
+	if out := h.Handle(ctx, ev); out.Resources || out.ChangedVM != "vm-1" {
+		t.Fatalf("edit: %+v", out)
+	}
+	bad, _ := events.NewChangeDisk(&agentv1.ChangeDiskCommand{VmUuid: "vm-1"}, now)
+	if out := h.Handle(ctx, bad); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS {
+		t.Fatalf("no op: %+v", out)
+	}
+	m.err = hypervisor.ErrNotFound
+	if out := h.Handle(ctx, ev); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND || out.ChangedVM != "" {
+		t.Fatalf("unknown VM: %+v", out)
+	}
+	m.err = nil
+
+	fs, _ := events.NewChangeFilesystem(&agentv1.ChangeFilesystemCommand{VmUuid: "vm-1", Op: agentv1.ChangeFilesystemCommand_OP_ADD, Target: "t"}, now)
+	if !commands.IsCommand(fs) {
+		t.Fatal("change_filesystem is not a command")
+	}
+	if out := h.Handle(ctx, fs); out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.ChangedVM != "vm-1" {
+		t.Fatalf("fs: %+v", out)
+	}
+	bad, _ = events.NewChangeFilesystem(&agentv1.ChangeFilesystemCommand{Op: agentv1.ChangeFilesystemCommand_OP_ADD}, now)
+	if out := h.Handle(ctx, bad); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS {
+		t.Fatalf("no vm: %+v", out)
+	}
+	m.err = hypervisor.ErrInvalidState
+	if out := h.Handle(ctx, fs); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_STATE || out.ChangedVM != "" {
+		t.Fatalf("refused: %+v", out)
+	}
+}
+
+func TestChangeVolumeCommand(t *testing.T) {
+	now := time.Now()
+	m := &mock{}
+	h := commands.New(m, 0)
+	ctx := context.Background()
+
+	ev, _ := events.NewChangeVolume(&agentv1.ChangeVolumeCommand{Op: agentv1.ChangeVolumeCommand_OP_CREATE, Pool: "p", Name: "v"}, now)
+	if !commands.IsCommand(ev) {
+		t.Fatal("change_volume is not a command")
+	}
+	out := h.Handle(ctx, ev)
+	if out.Result.GetStatus() != agentv1.CommandResult_STATUS_OK || out.Result.GetData()["path"] != "/p/v" || out.Volumes != "p" || !out.Resources {
+		t.Fatalf("create: %+v", out)
+	}
+	ev, _ = events.NewChangeVolume(&agentv1.ChangeVolumeCommand{Op: agentv1.ChangeVolumeCommand_OP_RESIZE, Pool: "p", Name: "v"}, now)
+	if out := h.Handle(ctx, ev); len(out.Result.GetData()) != 0 || out.Volumes != "p" {
+		t.Fatalf("resize: %+v", out)
+	}
+	ev, _ = events.NewChangeVolume(&agentv1.ChangeVolumeCommand{Op: agentv1.ChangeVolumeCommand_OP_CLONE, Pool: "p", Name: "v", NewName: "c", NewPool: "q"}, now)
+	if out := h.Handle(ctx, ev); out.Result.GetData()["path"] != "/p/v" || out.Volumes != "q" {
+		t.Fatalf("clone: %+v", out)
+	}
+	bad, _ := events.NewChangeVolume(&agentv1.ChangeVolumeCommand{Pool: "p", Name: "v"}, now)
+	if out := h.Handle(ctx, bad); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS || out.Volumes != "" {
+		t.Fatalf("no op: %+v", out)
+	}
+	m.err = hypervisor.ErrNotFound
+	if out := h.Handle(ctx, ev); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND || out.Volumes != "" || out.Resources {
+		t.Fatalf("failure: %+v", out)
+	}
+}

@@ -120,6 +120,9 @@ type fakeConn struct {
 	others         []fakeDomain
 	removedByPath  []string
 	removeByPathOf map[string]error
+	// resized, cloned, grown and backed record the volume and block-resize calls.
+	resized, cloned, grown, backed []string
+	resizeErr                      error
 }
 
 const caps = `<capabilities><host><uuid>host-1</uuid></host>

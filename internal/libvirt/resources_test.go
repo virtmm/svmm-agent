@@ -54,6 +54,11 @@ func TestResourcesNetworksAndPools(t *testing.T) {
 				XML: `<pool type='dir'><name>images</name><target><path>/var/lib/libvirt/images</path></target></pool>`,
 			},
 			{Name: "off", XML: "<pool type='logical'><name>off</name></pool>"},
+			{Name: "nfs", XML: `<pool type="netfs"><name>nfs</name><source><host name="nas"/><dir path="/export"/></source><target><path>/mnt/n</path></target></pool>`},
+			{Name: "iscsi", XML: `<pool type="iscsi"><name>iscsi</name><source><host name="san"/><device path="iqn.x"/></source></pool>`},
+			{Name: "lvm", XML: `<pool type="logical"><name>lvm</name><source><name>vg0</name></source></pool>`},
+			{Name: "bind", XML: `<pool type="dir"><name>bind</name><source><dir path="/x"/></source></pool>`},
+			{Name: "hostonly", XML: `<pool type="gluster"><name>h</name><source><host name="g"/></source></pool>`},
 			{Name: "broken", XML: "<nope"},
 		},
 	})
@@ -88,7 +93,15 @@ func TestResourcesNetworksAndPools(t *testing.T) {
 	if d := p[1]; d.GetType() != "logical" || d.GetPath() != "" {
 		t.Fatalf("pool without target = %v", d)
 	}
-	if d := p[2]; d.GetType() != "" || d.GetName() != "broken" {
+	for i, want := range []string{"nas:/export", "san/iqn.x", "vg0", "/x", "g"} {
+		if got := p[i+2].GetSource(); got != want {
+			t.Errorf("source of %s = %q, want %q", p[i+2].GetName(), got, want)
+		}
+	}
+	if d := p[0]; d.GetSource() != "" {
+		t.Fatalf("plain directory has a source: %v", d)
+	}
+	if d := p[7]; d.GetType() != "" || d.GetName() != "broken" {
 		t.Fatalf("unparsable pool = %v", d)
 	}
 }
