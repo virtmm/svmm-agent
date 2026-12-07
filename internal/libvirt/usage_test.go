@@ -238,6 +238,17 @@ func TestRegistrationReportsImageFormats(t *testing.T) {
 		t.Fatalf("formats = %v, want %v", got, want)
 	}
 
+	// qemu-img 11 words the heading differently and wraps the list.
+	hv = hvWith(capsConn{domcaps: domcapsXML})
+	hv.SetToolFinder(func(name string) (string, error) { return "/usr/bin/" + name, nil })
+	hv.SetToolRunner(func(string, ...string) ([]byte, error) {
+		return []byte("Command syntax:\n  snapshot - List\n\nSupported image formats:\n\n  blkdebug bochs file iscsi luks nbd\n  qcow qcow2 qed raw rbd vdi vhdx vmdk\n  vpc vvfat\n\nSee <https://qemu.org>.\n"), nil
+	})
+	reg, _ = hv.Registration(context.Background())
+	if got := reg.GetCapabilities().GetImageFormats(); !slices.Equal(got, []string{"raw", "qcow2", "qed", "vdi", "vhdx", "vmdk", "vpc"}) {
+		t.Fatalf("qemu-img 11 formats = %v", got)
+	}
+
 	// No qemu-img, no formats.
 	hv = hvWith(capsConn{domcaps: domcapsXML})
 	hv.SetToolFinder(func(string) (string, error) { return "", errors.New("not found") })

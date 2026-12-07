@@ -44,6 +44,7 @@ func (h *Hypervisor) CreateVM(_ context.Context, spec *agentv1.VmSpec, start boo
 		return hypervisor.VMRef{}, err
 	}
 	host := hostFor(caps)
+	host.Session = strings.Contains(h.uri, "/session")
 
 	// Refuse a name that is taken before creating anything.
 	if d, err := c.LookupDomainByName(spec.GetName()); err == nil {

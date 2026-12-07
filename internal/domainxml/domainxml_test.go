@@ -179,3 +179,28 @@ func TestBuildAarch64(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildLeavesFreePCIePortsForHotplug(t *testing.T) {
+	xml, err := domainxml.Build(spec(), domainxml.Host{Arch: "x86_64", KVM: true}, "/pool/web-1.qcow2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(xml, `model="pcie-root-port"`); n < 10 {
+		t.Fatalf("%d free root ports, want at least 10:\n%s", n, xml)
+	}
+}
+
+func TestBuildOnASessionConnectionUsesUserNetworking(t *testing.T) {
+	xml, err := domainxml.Build(spec(), domainxml.Host{Arch: "x86_64", Session: true}, "/p/web-1.qcow2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(xml, `<interface type="user">`) || strings.Contains(xml, `network="default"`) {
+		t.Fatalf("expected user-mode networking:\n%s", xml)
+	}
+	// On a system connection the default network stays.
+	xml, _ = domainxml.Build(spec(), domainxml.Host{Arch: "x86_64"}, "/p/web-1.qcow2")
+	if !strings.Contains(xml, `<interface type="network">`) {
+		t.Fatalf("system connection lost its network:\n%s", xml)
+	}
+}

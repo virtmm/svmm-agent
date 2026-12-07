@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
 	"github.com/virtmm/svmm-agent/internal/libvirt"
@@ -189,6 +190,7 @@ func newHVWith(c libvirt.Conn) (*libvirt.Hypervisor, libvirt.Conn) {
 
 func TestRegistrationReportsHostFromLibvirt(t *testing.T) {
 	hv, _ := newHV(lv.DOMAIN_RUNNING)
+	hv.SetFileReader(files(nil)) // no machine id: libvirt's UUID is used
 	reg, err := hv.Registration(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -344,5 +346,55 @@ func TestVMIsReportedWithItsPersistentXML(t *testing.T) {
 	}
 	if vm.GetXml() != "<domain>config</domain>" {
 		t.Fatalf("xml = %q", vm.GetXml())
+	}
+}
+
+// eventedConn is a connection with events that the test fires by hand.
+type eventedConn struct {
+	*fakeConn
+	notify  func()
+	closed  chan struct{}
+	cancels int
+}
+
+func (e *eventedConn) WatchEvents(notify func()) (<-chan struct{}, func(), error) {
+	e.notify = notify
+	e.closed = make(chan struct{})
+	return e.closed, func() { e.cancels++ }, nil
+}
+
+func TestChangesFollowLibvirtEvents(t *testing.T) {
+	ec := &eventedConn{fakeConn: &fakeConn{dom: fakeDomain{uuid: "vm-1"}}}
+	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return ec, nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ch, err := hv.Changes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait := func() {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("no wake-up")
+		}
+	}
+	wait() // registering looks again, in case something changed while nobody listened
+	ec.notify()
+	ec.notify() // coalesced
+	wait()
+	select {
+	case <-ch:
+		t.Fatal("events were not coalesced")
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestChangesWithoutEventsAreUnsupported(t *testing.T) {
+	hv, _ := newHV(lv.DOMAIN_RUNNING)
+	if _, err := hv.Changes(context.Background()); !errors.Is(err, hypervisor.ErrUnsupported) {
+		t.Fatalf("err = %v", err)
 	}
 }

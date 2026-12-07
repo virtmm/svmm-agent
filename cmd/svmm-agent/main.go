@@ -63,6 +63,7 @@ func run() error {
 		UsageInterval:     cfg.UsageInterval,
 		ResourcesInterval: agent.DefaultResourcesInterval,
 		AddressesInterval: agent.DefaultAddressesInterval,
+		WatchInterval:     agent.DefaultWatchInterval,
 		Hypervisor:        hv,
 		Insecure:          cfg.Insecure,
 		Logger:            logger,

@@ -41,6 +41,9 @@ type Host struct {
 	Arch string
 	// KVM is true when guests can use hardware virtualization.
 	KVM bool
+	// Session is true for a user (qemu:///session) connection: it has no virtual networks, so a new
+	// VM gets user-mode networking.
+	Session bool
 }
 
 // ErrInvalidSpec wraps every validation failure.

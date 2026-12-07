@@ -1,6 +1,8 @@
 package libvirt
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"runtime"
 	"strings"
@@ -69,4 +71,26 @@ func cpuGeneration(caps string) string {
 		return ""
 	}
 	return strings.TrimSpace(doc.Model)
+}
+
+// hostIdentity is the UUID the server knows the machine by. An unprivileged (session) libvirt
+// cannot read the DMI UUID and invents another one, so libvirt's value differs between the
+// system and the session connection of one machine. The machine id (readable by everybody)
+// does not, so the identity is a hash of it, in UUID form so the raw id is never sent. Without
+// a machine id, libvirt's UUID is used.
+func hostIdentity(read readFunc, libvirtUUID string) string {
+	for _, path := range []string{"/etc/machine-id", "/var/lib/dbus/machine-id"} {
+		b, err := read(path)
+		if err != nil {
+			continue
+		}
+		id := strings.TrimSpace(string(b))
+		if len(id) < 16 {
+			continue
+		}
+		sum := sha256.Sum256([]byte("svmm-host:" + id))
+		h := hex.EncodeToString(sum[:16])
+		return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+	}
+	return libvirtUUID
 }

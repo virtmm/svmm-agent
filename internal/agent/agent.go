@@ -3,6 +3,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/virtmm/svmm-agent/internal/commands"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
@@ -39,6 +41,9 @@ type Options struct {
 	ResourcesInterval time.Duration
 	// AddressesInterval is the time between reports of the VMs' IP addresses. 0 turns them off.
 	AddressesInterval time.Duration
+	// WatchInterval is how often the VMs are compared with what the server was told, so a change made
+	// outside SVMM (a guest shutting down, virsh, a crash) reaches it. 0 turns it off.
+	WatchInterval time.Duration
 	// ReconnectMin and ReconnectMax bound the exponential backoff between
 	// connection attempts. Zero values use 1s and 30s.
 	ReconnectMin time.Duration
@@ -149,6 +154,9 @@ func (a *Agent) session(ctx context.Context) error {
 	if a.opts.AddressesInterval > 0 {
 		go a.every(ctx, a.opts.AddressesInterval, "vm addresses", out, a.sendAddresses)
 	}
+	if a.opts.WatchInterval > 0 {
+		go a.watchVMs(ctx, out)
+	}
 	recvErr := make(chan error, 1)
 	go func() { recvErr <- a.receive(ctx, st, out) }()
 
@@ -173,6 +181,9 @@ func (a *Agent) session(ctx context.Context) error {
 // DefaultUsageInterval is how often usage is reported unless configured otherwise.
 const DefaultUsageInterval = 10 * time.Second
 
+// DefaultWatchInterval is how often VM changes made outside SVMM are looked for.
+const DefaultWatchInterval = 5 * time.Second
+
 // DefaultAddressesInterval is how often the IP addresses of the VMs are reported.
 const DefaultAddressesInterval = 30 * time.Second
 
@@ -185,6 +196,12 @@ const DefaultResourcesInterval = time.Minute
 // happens and each time the reason changes, not on every tick, and the recovery is logged
 // too: without that, a host that never reports shows nothing, here or on the server.
 func (a *Agent) every(ctx context.Context, interval time.Duration, what string, out *sender, send func(context.Context, *sender) error) {
+	a.everyWake(ctx, interval, nil, what, out, send)
+}
+
+// everyWake is every, also running send when wake receives (changes are coalesced a little, so
+// a burst of events is one comparison). A nil wake never fires.
+func (a *Agent) everyWake(ctx context.Context, interval time.Duration, wake <-chan struct{}, what string, out *sender, send func(context.Context, *sender) error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	failing := ""
@@ -207,6 +224,8 @@ func (a *Agent) every(ctx context.Context, interval time.Duration, what string, 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-wake:
+			time.Sleep(wakeDelay)
 		}
 	}
 }
@@ -447,4 +466,84 @@ func (a *Agent) reportResources(ctx context.Context, out *sender) error {
 		a.opts.Logger.Warn("cannot read resources after command", zap.Error(err))
 		return nil
 	}
+}
+
+// vmWatcher returns the function of one session that reports the VMs libvirt changed behind
+// our back: the first call sends every VM, the next ones only what differs from what was
+// sent (state, definition, name, size) and the VMs that have gone. libvirt events would be
+// quicker, but a poll also sees what libvirt gives no event for (autostart, snapshots).
+func (a *Agent) vmWatcher() func(context.Context, *sender) error {
+	known := map[string][]byte{}
+	marshal := proto.MarshalOptions{Deterministic: true}
+	return func(ctx context.Context, out *sender) error {
+		vms, err := a.hypervis.ListVMs(ctx)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		seen := make(map[string]bool, len(vms))
+		for _, vm := range vms {
+			seen[vm.GetUuid()] = true
+			vm.Change = agentv1.Vm_CHANGE_UNSPECIFIED
+			state, err := marshal.Marshal(vm)
+			if err != nil {
+				return err
+			}
+			old, had := known[vm.GetUuid()]
+			if had && bytes.Equal(old, state) {
+				continue
+			}
+			vm.Change = agentv1.Vm_CHANGE_MODIFIED
+			if !had {
+				vm.Change = agentv1.Vm_CHANGE_ADDED
+			}
+			ev, err := events.NewVM(a.Source(), vm, now)
+			if err != nil {
+				return err
+			}
+			if err := out.send(ev); err != nil {
+				return fmt.Errorf("%w: %v", errSend, err)
+			}
+			known[vm.GetUuid()] = state
+		}
+		for uuid := range known {
+			if seen[uuid] {
+				continue
+			}
+			ev, err := events.NewVM(a.Source(), &agentv1.Vm{Uuid: uuid, Change: agentv1.Vm_CHANGE_REMOVED}, now)
+			if err != nil {
+				return err
+			}
+			if err := out.send(ev); err != nil {
+				return fmt.Errorf("%w: %v", errSend, err)
+			}
+			delete(known, uuid)
+		}
+		return nil
+	}
+}
+
+// wakeDelay lets a burst of libvirt events (a VM starting sends several) become one comparison.
+const wakeDelay = 200 * time.Millisecond
+
+// reconcileInterval is how often the VMs are compared when libvirt's events are used: they are
+// the trigger, this only catches an event that was lost (libvirt restarting, say).
+const reconcileInterval = time.Minute
+
+// watchVMs reports the changes made behind SVMM: on libvirt's events when the hypervisor has
+// them, with a slow comparison as a safety net, and on the short WatchInterval otherwise.
+func (a *Agent) watchVMs(ctx context.Context, out *sender) {
+	interval := a.opts.WatchInterval
+	var wake <-chan struct{}
+	if n, ok := a.hypervis.(hypervisor.ChangeNotifier); ok {
+		ch, err := n.Changes(ctx)
+		if err == nil {
+			wake = ch
+			interval = max(interval, reconcileInterval)
+			a.opts.Logger.Info("watching VM changes through libvirt events")
+		} else {
+			a.opts.Logger.Warn("libvirt events not available, polling for VM changes", zap.Error(err))
+		}
+	}
+	a.everyWake(ctx, interval, wake, "vm changes", out, a.vmWatcher())
 }

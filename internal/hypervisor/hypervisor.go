@@ -13,7 +13,7 @@ import (
 
 var (
 	// ErrNotFound means the VM does not exist.
-	ErrNotFound = errors.New("vm not found")
+	ErrNotFound = errors.New("not found")
 	// ErrUnsupported means this agent has no hypervisor access for the operation.
 	ErrUnsupported = errors.New("operation not supported")
 	// ErrInvalidState means the VM's current state does not allow the operation,
@@ -208,4 +208,13 @@ func (Unsupported) ChangeFilesystem(context.Context, *agentv1.ChangeFilesystemCo
 }
 func (Unsupported) ChangeVolume(context.Context, *agentv1.ChangeVolumeCommand) (string, error) {
 	return "", ErrUnsupported
+}
+
+// ChangeNotifier is implemented by a hypervisor that can say when its VMs changed, so the agent
+// need not look for changes made outside SVMM on a short timer.
+type ChangeNotifier interface {
+	// Changes returns a channel that receives when a VM may have changed (the sends coalesce:
+	// one pending value means "look again"). It ends with ctx. ErrUnsupported when the
+	// connection has no events.
+	Changes(ctx context.Context) (<-chan struct{}, error)
 }

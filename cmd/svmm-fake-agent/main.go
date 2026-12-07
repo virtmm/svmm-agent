@@ -69,6 +69,7 @@ func run() error {
 		UsageInterval:     agent.DefaultUsageInterval,
 		ResourcesInterval: agent.DefaultResourcesInterval,
 		AddressesInterval: agent.DefaultAddressesInterval,
+		WatchInterval:     agent.DefaultWatchInterval,
 		Hypervisor: fake.New(fake.Config{
 			AgentID: *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
 			Session: *session, User: *user, VMs: *vms,

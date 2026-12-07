@@ -48,10 +48,31 @@ func (h *Hypervisor) imageFormats() []string {
 
 func parseImageFormats(help string) []string {
 	have := map[string]bool{}
+	// "Supported formats: a b c" on one line (older qemu-img), or "Supported image formats:" followed
+	// by indented lines of names after a blank line (qemu-img 11).
+	listing, seen := false, false
 	for _, line := range strings.Split(help, "\n") {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Supported formats:"); ok {
-			for _, f := range strings.Fields(rest) {
-				have[f] = true
+		trimmed := strings.TrimSpace(line)
+		if listing {
+			indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+			switch {
+			case trimmed == "" && seen:
+				listing = false
+			case trimmed != "" && !indented:
+				listing = false
+			default:
+				for _, f := range strings.Fields(trimmed) {
+					have[f], seen = true, true
+				}
+			}
+			continue
+		}
+		for _, heading := range []string{"Supported formats:", "Supported image formats:"} {
+			if rest, ok := strings.CutPrefix(trimmed, heading); ok {
+				listing, seen = true, false
+				for _, f := range strings.Fields(rest) {
+					have[f], seen = true, true
+				}
 			}
 		}
 	}

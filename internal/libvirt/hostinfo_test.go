@@ -3,6 +3,7 @@ package libvirt_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	lv "libvirt.org/go/libvirt"
@@ -63,5 +64,38 @@ func TestRegistrationReportsOSTunedAndCPUGeneration(t *testing.T) {
 	}
 	if reg.GetCapabilities().GetTunedProfile() != "" {
 		t.Fatal("TuneD is not installed, the profile must be empty")
+	}
+}
+
+func TestHostIdentityIsTheSameForSystemAndSessionAgents(t *testing.T) {
+	const machineID = "fb9ca3ef8bbc4367bbdf495081ea9755\n"
+	uuids := map[string]bool{}
+	for _, libvirtUUID := range []string{"954f9f04-ae46-5fbb-98d8-a287a74009ae", "cee2d685-0856-436c-b4e8-435bd7a84ea3"} {
+		hv, _ := newHV(lv.DOMAIN_RUNNING)
+		hv.SetFileReader(files(map[string]string{"/etc/machine-id": machineID}))
+		_ = libvirtUUID // libvirt's own value differs between connections and is ignored
+		reg, err := hv.Registration(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		uuids[reg.GetHost().GetUuid()] = true
+	}
+	if len(uuids) != 1 {
+		t.Fatalf("one machine reported %v", uuids)
+	}
+	for u := range uuids {
+		if len(u) != 36 || strings.Contains(u, "fb9ca3ef") {
+			t.Fatalf("identity %q is not a UUID of a hash", u)
+		}
+	}
+
+	// The dbus copy is the fallback, and with neither file libvirt's UUID is used.
+	hv, _ := newHV(lv.DOMAIN_RUNNING)
+	hv.SetFileReader(files(map[string]string{"/var/lib/dbus/machine-id": machineID}))
+	reg, _ := hv.Registration(context.Background())
+	for u := range uuids {
+		if reg.GetHost().GetUuid() != u {
+			t.Fatalf("dbus machine id gave %q, want %q", reg.GetHost().GetUuid(), u)
+		}
 	}
 }

@@ -185,6 +185,14 @@ func addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock)
 	default:
 		return fmt.Errorf("%w: a new disk needs a path, or a pool and a volume", domainxml.ErrInvalidSpec)
 	}
+	if spec.Bus == "scsi" {
+		if err := ensureSCSIController(d); err != nil {
+			if created {
+				_ = c.DeleteVolume(pool, vol)
+			}
+			return err
+		}
+	}
 	spec.Dev = nextDev(list, spec.Bus)
 	x, err := domainxml.BuildDisk(spec)
 	if err == nil {
@@ -242,6 +250,9 @@ func removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.Change
 	src, block := cur.source()
 	var shared map[string]bool
 	if cmd.GetDeleteImage() && src != "" && !block {
+		if active(d) {
+			return fmt.Errorf("%w: shut the VM off to delete the image of a disk", hypervisor.ErrInvalidState)
+		}
 		var err error
 		if shared, err = usedByOthers(c, cmd.GetVmUuid()); err != nil {
 			return err
@@ -272,3 +283,19 @@ func redefine(c Conn, domainXML string) error {
 	}
 	return d.Free()
 }
+
+// ensureSCSIController gives a VM that has none a virtio-scsi controller before a SCSI disk
+// goes on it. Left alone, libvirt adds a legacy lsilogic controller, which has no slot on a q35
+// machine (the "No more available PCI slots" error when hot-plugging).
+func ensureSCSIController(d Domain) error {
+	cfg, err := d.ConfigXML()
+	if err != nil {
+		return err
+	}
+	if scsiController.MatchString(cfg) {
+		return nil
+	}
+	return d.AttachDevice(`<controller type="scsi" model="virtio-scsi"/>`, active(d))
+}
+
+var scsiController = regexp.MustCompile(`<controller[^>]*type=["']scsi["']`)

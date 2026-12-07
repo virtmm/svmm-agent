@@ -11,6 +11,11 @@ import (
 // metadataNS is the XML namespace of what SVMM records in a domain's metadata.
 const metadataNS = "https://svmm.io/xmlns/vm/1"
 
+// pcieRootPorts is how many root ports a new VM gets. libvirt puts the VM's own devices (about
+// six: USB, disk, network, balloon, rng, video) on the first ones, so this many leaves several
+// free for hot-plugging a disk or a network card.
+const pcieRootPorts = 12
+
 // Build returns the domain XML for spec on host. diskPath is the path of the
 // disk image: the new volume's path, or the existing image's. It is empty when
 // the VM has no disk.
@@ -91,6 +96,16 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 		return &libvirtxml.DomainDeviceBoot{Order: bootOrder}
 	}
 
+	// Free PCIe root ports: a device can only be hot-plugged into one (libvirt makes just the ports
+	// the defined devices need), so a running VM could not take a new disk or network card.
+	// Listing any PCI controller makes libvirt expect the whole tree, so the root comes first.
+	root := uint(0)
+	devs.Controllers = append(devs.Controllers, libvirtxml.DomainController{Type: "pci", Model: "pcie-root", Index: &root})
+	for i := 1; i <= pcieRootPorts; i++ {
+		idx := uint(i)
+		devs.Controllers = append(devs.Controllers, libvirtxml.DomainController{Type: "pci", Model: "pcie-root-port", Index: &idx})
+	}
+
 	src := spec.GetSource()
 	// The virt machine has no SATA controller: the CD-ROM goes on virtio-scsi.
 	cdromBus := "sata"
@@ -132,6 +147,9 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 	iface := libvirtxml.DomainInterface{
 		Source: &libvirtxml.DomainInterfaceSource{Network: &libvirtxml.DomainInterfaceSourceNetwork{Network: network}},
 		Model:  &libvirtxml.DomainInterfaceModel{Type: "virtio"},
+	}
+	if host.Session && network == DefaultNetwork {
+		iface.Source = &libvirtxml.DomainInterfaceSource{User: &libvirtxml.DomainInterfaceSourceUser{}}
 	}
 	if src.GetKind() == agentv1.VmSpec_InstallSource_KIND_PXE {
 		iface.Boot = nextBoot()

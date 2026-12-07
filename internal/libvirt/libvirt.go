@@ -194,8 +194,8 @@ func (h *Hypervisor) Close() error {
 	return err
 }
 
-// Registration describes the connection and the machine. The host UUID is the
-// one libvirt reports, so the system and session agents of one machine share it.
+// Registration describes the connection and the machine. The host UUID is derived
+// from the machine id (see hostIdentity), so the system and session agents of one machine share it.
 func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error) {
 	c, err := h.connection()
 	if err != nil {
@@ -209,6 +209,7 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 	if err != nil {
 		return nil, err
 	}
+	uuid = hostIdentity(h.readFile, uuid)
 	hostname, err := c.GetHostname()
 	if err != nil {
 		return nil, err

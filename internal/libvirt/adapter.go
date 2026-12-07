@@ -13,6 +13,7 @@ import (
 
 // Dial opens a real libvirt connection.
 func Dial(uri string) (Conn, error) {
+	startEventLoop()
 	c, err := lv.NewConnect(uri)
 	if err != nil {
 		return nil, err
@@ -196,10 +197,14 @@ func (c *realConn) ListVolumes(pool string, limit int) ([]VolumeInfo, bool, erro
 // volumeFormat reads <target><format type=...> from a volume's XML.
 func volumeFormat(desc string) string {
 	var doc struct {
-		Format string `xml:"target>format>type,attr"`
+		Target struct {
+			Format struct {
+				Type string `xml:"type,attr"`
+			} `xml:"format"`
+		} `xml:"target"`
 	}
 	_ = xml.Unmarshal([]byte(desc), &doc)
-	return doc.Format
+	return doc.Target.Format.Type
 }
 
 func (c *realConn) DeleteVolumeByPath(path string) error {

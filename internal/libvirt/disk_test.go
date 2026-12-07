@@ -182,6 +182,11 @@ func TestRemoveDisk(t *testing.T) {
 	if err := rm("vdb", false); err != nil || len(c.detached) != 1 || !strings.Contains(c.detached[0], "/pool/b.img") || !c.devLive[0] || len(c.removedByPath) != 0 {
 		t.Fatalf("%v %v", err, c.detached)
 	}
+	// A running VM still has the image open: it is not deleted under it.
+	if err := rm("vdb", true); !errors.Is(err, hypervisor.ErrInvalidState) || len(c.removedByPath) != 0 {
+		t.Fatalf("running: %v %v", err, c.removedByPath)
+	}
+	hv, c = diskHV(lv.DOMAIN_SHUTOFF)
 	if err := rm("vdb", true); err != nil || len(c.removedByPath) != 1 || c.removedByPath[0] != "/pool/b.img" {
 		t.Fatalf("%v %v", err, c.removedByPath)
 	}
@@ -353,5 +358,27 @@ func TestChangeVolumeOfARunningVM(t *testing.T) {
 	c.dom.xml = strings.Replace(disksXML, `<source file="/pool/a.qcow2"/><target dev="vda" bus="virtio"/>`, `<source file="/pool/a.qcow2"/><target dev="vda" bus="virtio"/><readonly/>`, 1)
 	if _, err := hv.ChangeVolume(ctx, clone); err != nil || len(c.cloned) != 1 {
 		t.Fatalf("clone read-only: %v %v", err, c.cloned)
+	}
+}
+
+func TestScsiDiskGetsAVirtioScsiController(t *testing.T) {
+	ctx := context.Background()
+	add := func(hv *libvirt.Hypervisor) error {
+		return hv.ChangeDisk(ctx, &agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_ADD,
+			Path: "/pool/s.img", Bus: "scsi"})
+	}
+	hv, c := diskHV(lv.DOMAIN_RUNNING)
+	if err := add(hv); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.attached) != 2 || !strings.Contains(c.attached[0], `model="virtio-scsi"`) || !strings.Contains(c.attached[1], `bus="scsi"`) {
+		t.Fatalf("attached %v", c.attached)
+	}
+
+	// A VM that has a SCSI controller keeps it.
+	hv, c = diskHV(lv.DOMAIN_RUNNING)
+	c.dom.configXML = strings.Replace(disksXML, "<devices>", `<devices><controller type="scsi" index="0" model="virtio-scsi"/>`, 1)
+	if err := add(hv); err != nil || len(c.attached) != 1 {
+		t.Fatalf("%v %v", err, c.attached)
 	}
 }

@@ -75,10 +75,19 @@ func createVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, vols map[string]Volu
 	if format != "qcow2" {
 		return "", fmt.Errorf("%w: only qcow2 volumes can have a backing volume", domainxml.ErrInvalidSpec)
 	}
-	if _, ok := vols[cmd.GetBacking()]; !ok {
+	// The backing volume is named by its name in the pool or by its path.
+	backing, ok := vols[cmd.GetBacking()]
+	if !ok {
+		for _, v := range vols {
+			if v.Path == cmd.GetBacking() {
+				backing, ok = v, true
+			}
+		}
+	}
+	if !ok {
 		return "", fmt.Errorf("%w: the pool has no backing volume %s", hypervisor.ErrNotFound, cmd.GetBacking())
 	}
-	return c.CreateBackedVolume(cmd.GetPool(), cmd.GetName(), format, cmd.GetCapacityBytes(), cmd.GetBacking())
+	return c.CreateBackedVolume(cmd.GetPool(), cmd.GetName(), format, cmd.GetCapacityBytes(), backing.Name)
 }
 
 func resizeVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo) error {
