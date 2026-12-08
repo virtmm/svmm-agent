@@ -37,6 +37,7 @@ func run() error {
 		tlsCert  = flag.String("tls-cert", "", "agent certificate (PEM); its common name must be the agent id")
 		tlsKey   = flag.String("tls-key", "", "agent private key (PEM)")
 		tlsCA    = flag.String("tls-ca", "", "CA that signed the server certificate (PEM)")
+		tlsName  = flag.String("tls-server-name", "", "name to check the server certificate against (default: the host of -server)")
 		agentID  = flag.String("agent-id", "svma-fake-1", "agent ID")
 		hostUUID = flag.String("host-uuid", "fake-host-1", "hardware UUID of the pretend machine")
 		hostname = flag.String("hostname", "fake-kvm", "host name")
@@ -48,7 +49,7 @@ func run() error {
 	)
 	flag.Parse()
 
-	creds, err := transport.Credentials(transport.Files{Cert: *tlsCert, Key: *tlsKey, CA: *tlsCA}, *agentID, *insec)
+	creds, err := transport.Credentials(transport.Files{Cert: *tlsCert, Key: *tlsKey, CA: *tlsCA, ServerName: *tlsName}, *agentID, *insec)
 	if err != nil {
 		return err
 	}

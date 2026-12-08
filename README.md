@@ -47,6 +47,7 @@ Priority: flags > environment > defaults.
 | `-tls-cert` | `SVMM_TLS_CERT` | `/etc/svmm-agent/pki/agent.crt` | agent certificate; its common name must equal the agent id |
 | `-tls-key` | `SVMM_TLS_KEY` | `/etc/svmm-agent/pki/agent.key` | its private key |
 | `-tls-ca` | `SVMM_TLS_CA` | `/etc/svmm-agent/pki/ca.crt` | CA that signed the server certificate; the only CA trusted |
+| `-tls-server-name` | `SVMM_TLS_SERVER_NAME` | host of `-server` | Name the server certificate is checked against, when it is not the host you connect to (an IP address, a tunnel) |
 | `-insecure` | `SVMM_INSECURE` | `false` | disable TLS (development only) |
 
 ## TLS

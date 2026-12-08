@@ -20,6 +20,9 @@ import (
 // Files are the paths of the agent's certificate, its key and the CA that signs the server.
 type Files struct {
 	Cert, Key, CA string
+	// ServerName is the name the server certificate is checked against. Empty means the host
+	// of the server address, which is what grpc does by default.
+	ServerName string
 }
 
 // Credentials returns the transport credentials. With insecure set there is no TLS at all
@@ -63,6 +66,7 @@ func TLSConfig(files Files, agentID string) (*tls.Config, error) {
 	return &tls.Config{
 		Certificates: []tls.Certificate{pair},
 		RootCAs:      pool, // only this CA: the system roots are not trusted
+		ServerName:   files.ServerName,
 		MinVersion:   tls.VersionTLS13,
 	}, nil
 }

@@ -27,6 +27,9 @@ type Config struct {
 	// that signed the server certificate (mutual TLS). The certificate's common
 	// name must be the agent id.
 	TLSCert, TLSKey, TLSCA string
+	// TLSServerName is the name to check the server certificate against, when it is not the
+	// host of ServerAddr (connecting by IP address, or through a tunnel). Empty: the host.
+	TLSServerName string
 	// LibvirtURI is the libvirt connection, for example qemu:///system. Empty
 	// means the platform default (see libvirt.DefaultURI).
 	LibvirtURI string
@@ -54,6 +57,7 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		TLSCert:           firstNonEmpty(getenv("SVMM_TLS_CERT"), DefaultPKIDir+"/agent.crt"),
 		TLSKey:            firstNonEmpty(getenv("SVMM_TLS_KEY"), DefaultPKIDir+"/agent.key"),
 		TLSCA:             firstNonEmpty(getenv("SVMM_TLS_CA"), DefaultPKIDir+"/ca.crt"),
+		TLSServerName:     getenv("SVMM_TLS_SERVER_NAME"),
 	}
 	if v := getenv("HEARTBEAT_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -80,6 +84,7 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 	fs.StringVar(&cfg.TLSCert, "tls-cert", cfg.TLSCert, "agent certificate (PEM); its common name must be the agent id")
 	fs.StringVar(&cfg.TLSKey, "tls-key", cfg.TLSKey, "agent private key (PEM)")
 	fs.StringVar(&cfg.TLSCA, "tls-ca", cfg.TLSCA, "CA that signed the server certificate (PEM); the only CA trusted")
+	fs.StringVar(&cfg.TLSServerName, "tls-server-name", cfg.TLSServerName, "name to check the server certificate against, when not the host of -server")
 	fs.StringVar(&cfg.LibvirtURI, "libvirt-uri", cfg.LibvirtURI, "libvirt URI (default qemu:///system, qemu:///session on macOS)")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err

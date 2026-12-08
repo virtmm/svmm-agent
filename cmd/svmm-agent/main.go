@@ -37,7 +37,7 @@ func run() error {
 	}
 	defer func() { _ = logger.Sync() }()
 
-	creds, err := transport.Credentials(transport.Files{Cert: cfg.TLSCert, Key: cfg.TLSKey, CA: cfg.TLSCA}, cfg.AgentID, cfg.Insecure)
+	creds, err := transport.Credentials(transport.Files{Cert: cfg.TLSCert, Key: cfg.TLSKey, CA: cfg.TLSCA, ServerName: cfg.TLSServerName}, cfg.AgentID, cfg.Insecure)
 	if err != nil {
 		return err
 	}

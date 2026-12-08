@@ -81,4 +81,13 @@ func TestTLSFilesDefaultToThePKIDirAndCanBeSet(t *testing.T) {
 	if cfg.TLSCert != "/env/a.crt" || cfg.TLSKey != "/env/a.key" || cfg.TLSCA != "/flag/ca.crt" {
 		t.Fatalf("overrides: %+v", cfg)
 	}
+
+	cfg, err = config.Load([]string{"-tls-server-name", "flag.example"}, env(map[string]string{"SVMM_TLS_SERVER_NAME": "env.example"}), host)
+	if err != nil || cfg.TLSServerName != "flag.example" {
+		t.Fatalf("server name: %+v %v", cfg, err)
+	}
+	cfg, _ = config.Load(nil, env(map[string]string{"SVMM_TLS_SERVER_NAME": "env.example"}), host)
+	if cfg.TLSServerName != "env.example" {
+		t.Fatalf("server name from env: %+v", cfg)
+	}
 }

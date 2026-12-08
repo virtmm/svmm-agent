@@ -202,3 +202,16 @@ func TestHandshake(t *testing.T) {
 		t.Fatal("a server signed by another CA must not be trusted")
 	}
 }
+
+func TestTLSConfigChecksTheServerNameItIsGiven(t *testing.T) {
+	p := newPKI(t)
+	files := p.issue(t, "svma-one", false)
+	files.ServerName = "lab.local"
+	cfg, err := transport.TLSConfig(files, "svma-one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ServerName != "lab.local" {
+		t.Fatalf("ServerName = %q", cfg.ServerName)
+	}
+}
