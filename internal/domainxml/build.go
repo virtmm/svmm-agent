@@ -1,7 +1,9 @@
 package domainxml
 
 import (
+	"encoding/xml"
 	"fmt"
+	"strings"
 
 	"libvirt.org/go/libvirtxml"
 
@@ -83,10 +85,14 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 		// libvirt picks the firmware image and the NVRAM template itself.
 		dom.OS.Firmware = "efi"
 	}
+	// A VM SVMM builds says so, so that `virsh dumpxml` shows where it came from and the server
+	// can tell it from a VM someone made outside SVMM, even after losing its own records.
+	variant := ""
 	if v := spec.GetOsVariant(); v != "" {
-		dom.Metadata = &libvirtxml.DomainMetadata{
-			XML: fmt.Sprintf(`<svmm:vm xmlns:svmm=%q><svmm:os>%s</svmm:os></svmm:vm>`, metadataNS, v),
-		}
+		variant = "<svmm:os>" + xmlEscape(v) + "</svmm:os>"
+	}
+	dom.Metadata = &libvirtxml.DomainMetadata{
+		XML: fmt.Sprintf(`<svmm:vm xmlns:svmm=%q><svmm:origin>created</svmm:origin>%s</svmm:vm>`, metadataNS, variant),
 	}
 
 	devs := dom.Devices
@@ -205,4 +211,11 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 	}}
 
 	return dom.Marshal()
+}
+
+// xmlEscape makes s safe as XML text.
+func xmlEscape(s string) string {
+	var b strings.Builder
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
 }

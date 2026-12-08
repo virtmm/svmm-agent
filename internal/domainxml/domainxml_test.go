@@ -204,3 +204,17 @@ func TestBuildOnASessionConnectionUsesUserNetworking(t *testing.T) {
 		t.Fatalf("system connection lost its network:\n%s", xml)
 	}
 }
+
+func TestBuiltVMsCarryTheSVMMOriginMarker(t *testing.T) {
+	s := spec()
+	s.OsVariant = "fedora40"
+	out, err := domainxml.Build(s, domainxml.Host{Arch: "x86_64"}, "/p/m.qcow2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"https://svmm.io/xmlns/vm/1", "<svmm:origin>created</svmm:origin>", "<svmm:os>fedora40</svmm:os>"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+}
