@@ -134,6 +134,9 @@ type Hypervisor struct {
 	// readFile reads host files such as /etc/os-release (os.ReadFile).
 	readFile readFunc
 
+	// sysRoot is where sysfs is mounted (/sys); tests point it at a directory they built.
+	sysRoot string
+
 	mu   sync.Mutex
 	conn Conn
 }
@@ -146,7 +149,7 @@ func New(uri string, dial Dialer) *Hypervisor {
 	if dial == nil {
 		dial = Dial
 	}
-	return &Hypervisor{uri: uri, dial: dial, findTool: lookTool, runTool: runTool, readFile: os.ReadFile}
+	return &Hypervisor{uri: uri, dial: dial, findTool: lookTool, runTool: runTool, readFile: os.ReadFile, sysRoot: "/sys"}
 }
 
 // DefaultURI is the libvirt URI used when none is configured: the per-user
@@ -247,6 +250,9 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 func (h *Hypervisor) SetToolRunner(run func(path string, args ...string) ([]byte, error)) {
 	h.runTool = run
 }
+
+// SetSysRoot replaces where sysfs is read from (default /sys). For tests.
+func (h *Hypervisor) SetSysRoot(root string) { h.sysRoot = root }
 
 // SetFileReader replaces how host files are read (default os.ReadFile). For tests.
 func (h *Hypervisor) SetFileReader(read func(string) ([]byte, error)) { h.readFile = read }
@@ -524,13 +530,14 @@ func toVM(d Domain, now time.Time) (*agentv1.Vm, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The persistent definition: what an operator edits, and what shows a change that
-	// only a restart applies. A transient VM has only the live one.
-	xmlDesc, err := d.ConfigXML()
+	// The definition as it is now (ports allocated, devices hot-plugged). For a domain that is
+	// running or paused the saved definition, which is what an operator edits and what the next
+	// start uses, goes in InactiveXml; for one that is off the two are the same.
+	xmlDesc, err := d.XML()
 	if err != nil {
 		return nil, err
 	}
-	return &agentv1.Vm{
+	vm := &agentv1.Vm{
 		Uuid:        uuid,
 		Name:        name,
 		State:       state(info.State),
@@ -538,7 +545,14 @@ func toVM(d Domain, now time.Time) (*agentv1.Vm, error) {
 		MemoryBytes: info.MaxMem << 10, // libvirt reports KiB
 		Xml:         xmlDesc,
 		ObservedAt:  timestamppb.New(now),
-	}, nil
+	}
+	if activeState(info.State) {
+		if saved, err := d.ConfigXML(); err == nil && saved != xmlDesc {
+			vm.InactiveXml = saved
+		}
+	}
+	fillDetails(vm, d, info)
+	return vm, nil
 }
 
 func state(s lv.DomainState) agentv1.Vm_State {

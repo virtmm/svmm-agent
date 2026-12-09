@@ -104,15 +104,24 @@ func expectReport(t *testing.T, ch <-chan *cloudeventsv1.CloudEvent, n int) {
 	if _, err := events.ParseRegistration(nextEvent(t, ch)); err != nil {
 		t.Fatalf("expected registration: %v", err)
 	}
+	withSnapshots := 0
 	for i := 0; i < n; i++ {
 		vm, err := events.ParseVM(nextEvent(t, ch))
 		if err != nil || vm.GetChange() != agentv1.Vm_CHANGE_ADDED {
 			t.Fatalf("expected an added VM: %v %v", vm, err)
 		}
+		if vm.GetSnapshotCount() > 0 {
+			withSnapshots++
+		}
 	}
 	sync, err := events.ParseVMSyncComplete(nextEvent(t, ch))
 	if err != nil || len(sync.GetVmUuids()) != n {
 		t.Fatalf("expected a sync marker listing %d VMs: %v %v", n, sync, err)
+	}
+	for i := 0; i < withSnapshots; i++ {
+		if _, err := events.ParseVMSnapshots(nextEvent(t, ch)); err != nil {
+			t.Fatalf("expected a snapshot list: %v", err)
+		}
 	}
 }
 

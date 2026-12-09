@@ -280,3 +280,48 @@ func TestFakeResources(t *testing.T) {
 		t.Fatalf("pool = %v", p)
 	}
 }
+
+func TestFakeReportsVMSettings(t *testing.T) {
+	h := newHV(3)
+	vms, _ := h.ListVMs(context.Background())
+	if !vms[0].GetAutostart() || !vms[0].GetPersistent() || vms[0].GetSnapshotCount() != 2 || vms[1].GetAutostart() {
+		t.Fatalf("settings = %v %v", vms[0], vms[1])
+	}
+	if vms[1].GetState() == agentv1.Vm_STATE_RUNNING && (vms[1].GetInactiveXml() == "" || vms[1].GetInactiveXml() == vms[1].GetXml()) {
+		t.Fatalf("no pending change on %v", vms[1].GetName())
+	}
+	snaps, err := h.VMSnapshots(context.Background(), vms[0].GetUuid())
+	if err != nil || len(snaps.GetSnapshots()) != 2 || snaps.GetSnapshots()[1].GetParent() != "snap-1" || !snaps.GetSnapshots()[1].GetCurrent() {
+		t.Fatalf("snaps = %v err=%v", snaps, err)
+	}
+	if _, err := h.VMSnapshots(context.Background(), "nope"); !errors.Is(err, hypervisor.ErrNotFound) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestFakeReportsTopologyAndAssignability(t *testing.T) {
+	res, err := newHV(1).Resources(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	top := res.GetTopology()
+	if len(top.GetNumaCells()) != 2 || len(top.GetHugepages()) != 2 || len(top.GetNumaCells()[0].GetHugepages()) != 2 {
+		t.Fatalf("topology = %v", top)
+	}
+	var no, yes int
+	for _, d := range res.GetDevices() {
+		switch {
+		case d.Assignable != nil && !*d.Assignable && d.GetAssignableReason() != "":
+			no++
+		case d.Assignable != nil && *d.Assignable:
+			yes++
+		}
+	}
+	if no == 0 || yes == 0 {
+		t.Fatalf("assignable: %d no, %d yes", no, yes)
+	}
+	n := res.GetNetworks()[0]
+	if n.GetDhcpStart() == "" || len(n.GetLeases()) == 0 || len(n.GetStaticHosts()) == 0 {
+		t.Fatalf("network = %v", n)
+	}
+}

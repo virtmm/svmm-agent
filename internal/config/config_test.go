@@ -91,3 +91,26 @@ func TestTLSFilesDefaultToThePKIDirAndCanBeSet(t *testing.T) {
 		t.Fatalf("server name from env: %+v", cfg)
 	}
 }
+
+func TestGoodbyeSettings(t *testing.T) {
+	cfg, err := config.Load(nil, env(nil), host)
+	if err != nil || cfg.GoodbyeReason != "" || cfg.GoodbyeExpected != 0 {
+		t.Fatalf("defaults: %+v %v", cfg, err)
+	}
+	cfg, err = config.Load(nil, env(map[string]string{"SVMM_GOODBYE_REASON": "reboot", "SVMM_GOODBYE_EXPECTED_SECONDS": "90"}), host)
+	if err != nil || cfg.GoodbyeReason != "reboot" || cfg.GoodbyeExpected != 90*time.Second {
+		t.Fatalf("env: %+v %v", cfg, err)
+	}
+	cfg, err = config.Load([]string{"-dump-profile", "-"}, env(nil), host)
+	if err != nil || cfg.DumpProfile != "-" {
+		t.Fatalf("dump-profile: %q, %v", cfg.DumpProfile, err)
+	}
+
+	cfg, err = config.Load([]string{"-goodbye-reason", "maintenance"}, env(map[string]string{"SVMM_GOODBYE_REASON": "reboot"}), host)
+	if err != nil || cfg.GoodbyeReason != "maintenance" {
+		t.Fatalf("flag: %+v %v", cfg, err)
+	}
+	if _, err := config.Load(nil, env(map[string]string{"SVMM_GOODBYE_EXPECTED_SECONDS": "soon"}), host); err == nil {
+		t.Fatal("expected an error for a bad number of seconds")
+	}
+}

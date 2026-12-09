@@ -19,6 +19,7 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/agent"
 	"github.com/virtmm/svmm-agent/internal/fake"
+	"github.com/virtmm/svmm-agent/internal/profile"
 	"github.com/virtmm/svmm-agent/internal/transport"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
@@ -47,8 +48,33 @@ func run() error {
 		vncAddr  = flag.String("vnc-addr", "", "host:port of a local VNC server (for example a qemu -vnc :1 or a Xvnc) that every running fake VM relays its console to")
 		interval = flag.Duration("heartbeat-interval", 30*time.Second, "heartbeat interval")
 		copyTime = flag.Duration("copy-time", 0, "how long a pretend volume copy takes, to see the progress of a clone (for example 20s)")
+		goodbye  = flag.String("goodbye-reason", "", "why the agent says goodbye on shutdown: agent_restart (default), reboot or poweroff")
+		profileF = flag.String("profile", "", "pretend to be the machine of this profile (made with svmm-agent -dump-profile on a real host): its CPU, capabilities, NICs, networks, pools and devices; the UUID, host name, agent id and MACs stay the fake's own")
+		dumpF    = flag.String("dump-profile", "", "write the profile of this fake machine (the one it would report, with -profile applied) to FILE (- for standard output) and exit")
 	)
 	flag.Parse()
+
+	var prof *profile.Profile
+	if *profileF != "" {
+		p, err := profile.Load(*profileF)
+		if err != nil {
+			return fmt.Errorf("-profile: %w", err)
+		}
+		prof = p
+	}
+
+	cfg := fake.Config{
+		CopyTime: *copyTime,
+		AgentID:  *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
+		Session: *session, User: *user, VMs: *vms, Profile: prof,
+	}
+	if *dumpF != "" {
+		p, err := profile.Capture(context.Background(), fake.New(cfg))
+		if err != nil {
+			return err
+		}
+		return p.Save(*dumpF, func(b []byte) error { _, err := os.Stdout.Write(b); return err })
+	}
 
 	creds, err := transport.Credentials(transport.Files{Cert: *tlsCert, Key: *tlsKey, CA: *tlsCA, ServerName: *tlsName}, *agentID, *insec)
 	if err != nil {
@@ -72,11 +98,8 @@ func run() error {
 		ResourcesInterval: agent.DefaultResourcesInterval,
 		AddressesInterval: agent.DefaultAddressesInterval,
 		WatchInterval:     agent.DefaultWatchInterval,
-		Hypervisor: fake.New(fake.Config{
-			CopyTime: *copyTime,
-			AgentID:  *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
-			Session: *session, User: *user, VMs: *vms,
-		}),
+		Goodbye:           agent.GoodbyeFunc(*goodbye, 0, func() agentv1.Goodbye_Reason { return agentv1.Goodbye_REASON_AGENT_RESTART }),
+		Hypervisor:        fake.New(cfg),
 	})
 	fmt.Printf("reporting %d VMs for host %s as %s (Ctrl-C to stop)\n", *vms, *hostUUID, *agentID)
 	if err := a.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {

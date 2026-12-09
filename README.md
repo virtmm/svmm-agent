@@ -34,6 +34,31 @@ machine and VMs (registration, one event per VM, sync-complete, then heartbeats)
   -host-uuid host-1 -hostname kvm1 -session -user alice -vms 2
 ```
 
+### Fake hosts that look like a real one
+
+To try clusters (compatibility checks, adoption, scheduling) with several hosts, capture what a
+real host reports and start fake hosts that copy it:
+
+```
+# on the real host (needs libvirt): writes the registration and the resources as JSON
+svmm-agent -dump-profile lab-host.json
+
+# any number of fake hosts of that kind; each has its own UUID, name, agent id and MAC addresses
+./bin/svmm-fake-agent -profile lab-host.json -agent-id svma-demo-1 -host-uuid demo-host-1 \
+  -hostname demo-kvm1 -server localhost:50051 -insecure
+
+# or a whole cluster with scripts/fake-cluster.sh (see its header): start N hosts, make the
+# cluster through the REST API, add -odd 3:cpu to make host 3 a different kind and see the refusal
+scripts/fake-cluster.sh start -p lab-host.json -n 3 -prefix demo -server lab.local:50051 \
+  -pki ~/svmm-pki -tls-server-name lab.local
+scripts/fake-cluster.sh cluster -api http://lab.local:4000 -token svmm_... -name demo -n 3 -prefix demo
+scripts/fake-cluster.sh stop
+```
+
+`svmm-fake-agent -dump-profile FILE` writes the profile of a fake machine (with `-profile`
+applied), for trying this without libvirt. A profile names the host's hardware, MAC addresses and
+storage paths: look at it before sharing it.
+
 ## Configuration
 
 Priority: flags > environment > defaults.
@@ -49,6 +74,8 @@ Priority: flags > environment > defaults.
 | `-tls-ca` | `SVMM_TLS_CA` | `/etc/svmm-agent/pki/ca.crt` | CA that signed the server certificate; the only CA trusted |
 | `-tls-server-name` | `SVMM_TLS_SERVER_NAME` | host of `-server` | Name the server certificate is checked against, when it is not the host you connect to (an IP address, a tunnel) |
 | `-insecure` | `SVMM_INSECURE` | `false` | disable TLS (development only) |
+| `-goodbye-reason` | `SVMM_GOODBYE_REASON` | detected | why the agent stops: `agent_restart`, `reboot`, `poweroff`. Empty: read from `systemctl list-jobs` |
+| — | `SVMM_GOODBYE_EXPECTED_SECONDS` | `0` | how long the server should expect the agent to be away |
 
 ## TLS
 
@@ -106,3 +133,19 @@ before publishing.
 ## License
 
 Apache-2.0
+
+## What is reported
+
+Beyond registration, VM events and usage, the agent reports:
+
+- **Per VM**: `autostart`, `persistent`, maximum and current memory, online and maximum vCPUs,
+  snapshot count. `xml` is the **live** definition; for a running or paused VM whose saved
+  definition differs, `inactive_xml` holds the saved one (a pending change). Without
+  `inactive_xml` the two are the same.
+- **Snapshots** (`io.svmm.agent.vm_snapshots.v1`): the whole list of a VM after the sync and
+  whenever its snapshot count changes.
+- **Host resources**: NUMA topology (cells, CPUs, distances, memory), huge pages (host and per cell),
+  per-device `assignable` with a reason (IOMMU, host-used devices, shared groups), and network
+  detail (DHCP range, domain, static hosts, leases, IPv6).
+- **Goodbye** (`io.svmm.agent.goodbye.v1`): sent on a clean shutdown with the reason (agent restart,
+  reboot, poweroff) so the server can tell a planned stop from a failure.

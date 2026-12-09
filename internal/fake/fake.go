@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/profile"
 	"github.com/virtmm/svmm-agent/internal/progress"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 	"libvirt.org/go/libvirtxml"
@@ -36,6 +38,10 @@ type Config struct {
 	// CopyTime is how long a pretend volume copy takes; zero is instant. It makes the progress
 	// of a clone visible when trying the server and the UI.
 	CopyTime time.Duration
+	// Profile, when set, is the machine to pretend to be: its CPU, capabilities, NICs, networks,
+	// pools, devices and topology (see internal/profile). The UUID, host name, agent id and the
+	// MAC addresses are the fake's own, so many fakes can share one profile.
+	Profile *profile.Profile
 }
 
 // Hypervisor is an in-memory hypervisor. It is safe for concurrent use.
@@ -61,10 +67,14 @@ var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
 // New creates the fake machine: every third VM starts shut off, the rest run.
 func New(cfg Config) *Hypervisor {
 	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}, volumes: fakeVolumes()}
+	defer h.applyProfile()
 	h.nets = []*agentv1.HostResources_Network{
 		{
 			Name: "default", Uuid: cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
 			Bridge: "virbr0", ForwardMode: "nat", Address: "192.168.122.1/24", Dhcp: true,
+			DhcpStart: "192.168.122.2", DhcpEnd: "192.168.122.254", Domain: "fake.lab", Ipv6Address: "fd00:122::1/64",
+			StaticHosts: []*agentv1.HostResources_HostEntry{{Mac: "52:54:00:00:00:01", Name: "web", Ip: "192.168.122.10"}},
+			Leases:      []*agentv1.HostResources_Lease{{Mac: "52:54:00:00:00:02", Ip: "192.168.122.55", Hostname: "guest2", ExpiresAt: time.Now().Add(time.Hour).Unix()}},
 		},
 		{Name: "isolated", Uuid: cfg.HostUUID + "-net-isolated", Persistent: true, Bridge: "virbr1", Address: "10.10.0.1/24"},
 	}
@@ -84,12 +94,18 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
 	if i%3 == 2 {
 		state = agentv1.Vm_STATE_SHUTOFF
 	}
-	return &agentv1.Vm{
+	memory := uint64(1+i%4) << 30
+	autostart, persistent := i%2 == 0, true
+	vm := &agentv1.Vm{
 		Uuid:        uuid,
 		Name:        fmt.Sprintf("%s-vm%d", c.Hostname, i),
 		State:       state,
 		Vcpus:       uint32(1 + i%4),
-		MemoryBytes: uint64(1+i%4) << 30,
+		MemoryBytes: memory,
+		Autostart:   &autostart,
+		Persistent:  &persistent,
+		// What libvirt knows beyond the XML: the ceiling of the balloon and of the vCPUs.
+		MaxMemoryBytes: 2 * memory, CurrentMemoryBytes: memory, OnlineVcpus: uint32(1 + i%4), MaxVcpus: uint32(2 * (1 + i%4)),
 		Xml: fmt.Sprintf(`<domain type="kvm">
   <name>%s-vm%d</name>
   <uuid>%s</uuid>
@@ -102,10 +118,48 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
 </domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4, macFor(i)),
 		ObservedAt: timestamppb.New(now),
 	}
+	if i == 0 {
+		vm.SnapshotCount = 2 // the VM with snapshots
+	}
+	if i == 1 && state == agentv1.Vm_STATE_RUNNING {
+		// A change waits for the next start: the saved definition has more memory.
+		vm.InactiveXml = strings.Replace(vm.Xml, `<memory unit="GiB">2</memory>`, `<memory unit="GiB">4</memory>`, 1)
+	}
+	return vm
+}
+
+// VMSnapshots lists the pretend snapshots of a VM: as many as its snapshot count says, each the
+// child of the one before.
+func (h *Hypervisor) VMSnapshots(_ context.Context, uuid string) (*agentv1.VmSnapshots, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	vm, ok := h.vms[uuid]
+	if !ok {
+		return nil, hypervisor.ErrNotFound
+	}
+	out := &agentv1.VmSnapshots{VmUuid: uuid}
+	for i := range vm.GetSnapshotCount() {
+		s := &agentv1.VmSnapshots_Snapshot{
+			Name:        fmt.Sprintf("snap-%d", i+1),
+			Description: fmt.Sprintf("pretend snapshot %d", i+1),
+			State:       "shutoff",
+			CreatedAt:   timestamppb.New(time.Now().Add(-time.Duration(vm.GetSnapshotCount()-i) * time.Hour)),
+			Current:     i+1 == vm.GetSnapshotCount(),
+			Kind:        "internal",
+		}
+		if i > 0 {
+			s.Parent = fmt.Sprintf("snap-%d", i)
+		}
+		out.Snapshots = append(out.Snapshots, s)
+	}
+	return out, nil
 }
 
 // Registration describes the fake connection and machine.
 func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error) {
+	if h.cfg.Profile != nil {
+		return h.profileRegistration(), nil
+	}
 	ct := agentv1.Registration_CONNECTION_TYPE_SYSTEM
 	if h.cfg.Session {
 		ct = agentv1.Registration_CONNECTION_TYPE_SESSION
@@ -441,10 +495,12 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 	res := &agentv1.HostResources{
 		Networks: h.networkList(),
 		Devices: []*agentv1.HostResources_NodeDevice{
-			{Name: "pci_0000_01_00_0", Type: "pci", Address: "0000:01:00.0", VendorId: "10de", ProductId: "2684", Vendor: "NVIDIA Corporation", Product: "AD102 [GeForce RTX 4090]", Class: "0x030000", IommuGroup: 14, Driver: "vfio-pci", NumaNode: 0},
-			{Name: "pci_0000_01_00_1", Type: "pci", Address: "0000:01:00.1", VendorId: "10de", ProductId: "22ba", Vendor: "NVIDIA Corporation", Product: "AD102 High Definition Audio", Class: "0x040300", IommuGroup: 14, Driver: "vfio-pci", NumaNode: 0},
-			{Name: "pci_0000_03_00_0", Type: "pci", Address: "0000:03:00.0", VendorId: "144d", ProductId: "a80a", Vendor: "Samsung", Product: "NVMe SSD Controller", Class: "0x010802", IommuGroup: 20, Driver: "nvme", NumaNode: 0},
+			{Name: "pci_0000_01_00_0", Type: "pci", Address: "0000:01:00.0", VendorId: "10de", ProductId: "2684", Vendor: "NVIDIA Corporation", Product: "AD102 [GeForce RTX 4090]", Class: "0x030000", IommuGroup: 14, Driver: "nvidia", NumaNode: 0, Assignable: ptr(false), AssignableReason: "the host's display (boot VGA)"},
+			{Name: "pci_0000_01_00_1", Type: "pci", Address: "0000:01:00.1", VendorId: "10de", ProductId: "22ba", Vendor: "NVIDIA Corporation", Product: "AD102 High Definition Audio", Class: "0x040300", IommuGroup: 14, Driver: "snd_hda_intel", NumaNode: 0, Assignable: ptr(false), AssignableReason: "iommu group shared with 0000:01:00.0"},
+			{Name: "pci_0000_03_00_0", Type: "pci", Address: "0000:03:00.0", VendorId: "144d", ProductId: "a80a", Vendor: "Samsung", Product: "NVMe SSD Controller", Class: "0x010802", IommuGroup: 20, Driver: "nvme", NumaNode: 0, Assignable: ptr(false), AssignableReason: "used by the host (nvme0n1)"},
+			{Name: "pci_0000_41_00_0", Type: "pci", Address: "0000:41:00.0", VendorId: "8086", ProductId: "1572", Vendor: "Intel Corporation", Product: "Ethernet Controller X710", Class: "0x020000", IommuGroup: 21, Driver: "vfio-pci", NumaNode: 1, Assignable: ptr(true)},
 		},
+		Topology: fakeTopology(),
 		Interfaces: []*agentv1.HostResources_HostInterface{
 			{Name: "eno1", Kind: "physical", Mac: "aa:bb:cc:00:00:01", Mtu: 1500, LinkUp: true, SpeedMbps: 10000, Driver: "ixgbe", Master: "br0"},
 			{Name: "eno2", Kind: "physical", Mac: "aa:bb:cc:00:00:02", Mtu: 1500, Driver: "ixgbe"},
@@ -463,7 +519,37 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 	for _, p := range h.extraPools {
 		res.Pools = append(res.Pools, proto.Clone(p).(*agentv1.HostResources_StoragePool))
 	}
+	if h.cfg.Profile != nil {
+		res = h.profileResources(res)
+	}
 	return res, nil
+}
+
+func ptr[T any](v T) *T { return &v }
+
+// fakeTopology is a two-socket machine with a NUMA cell per socket and 2 MiB and 1 GiB huge pages.
+func fakeTopology() *agentv1.HostResources_HostTopology {
+	const gib = 1 << 30
+	cell := func(id uint32, free uint64, cpus []uint32, dist []uint32, hp2m, hp1g [2]uint64) *agentv1.HostResources_NumaCell {
+		return &agentv1.HostResources_NumaCell{
+			Id: id, MemoryBytes: 32 * gib, FreeBytes: free, Cpus: cpus, Distances: dist,
+			Hugepages: []*agentv1.HostResources_HugePages{
+				{SizeKib: 2048, Total: hp2m[0], Free: hp2m[1]},
+				{SizeKib: 1048576, Total: hp1g[0], Free: hp1g[1]},
+			},
+		}
+	}
+	return &agentv1.HostResources_HostTopology{
+		Sockets: 2, CoresPerSocket: 4, ThreadsPerCore: 2, CpuMhz: 3000, MemoryBytes: 64 * gib,
+		NumaCells: []*agentv1.HostResources_NumaCell{
+			cell(0, 18*gib, []uint32{0, 1, 2, 3, 4, 5, 6, 7}, []uint32{10, 21}, [2]uint64{1024, 900}, [2]uint64{4, 2}),
+			cell(1, 25*gib, []uint32{8, 9, 10, 11, 12, 13, 14, 15}, []uint32{21, 10}, [2]uint64{1024, 1024}, [2]uint64{4, 4}),
+		},
+		Hugepages: []*agentv1.HostResources_HugePages{
+			{SizeKib: 2048, Total: 2048, Free: 1924},
+			{SizeKib: 1048576, Total: 8, Free: 6},
+		},
+	}
 }
 
 // networkList copies the networks, so a report never shares memory with later changes.

@@ -251,3 +251,10 @@ type marked struct{ kind, err error }
 func (m *marked) Error() string        { return m.err.Error() }
 func (m *marked) Unwrap() error        { return m.err }
 func (m *marked) Is(target error) bool { return target == m.kind }
+
+// SnapshotLister is implemented by a hypervisor that can list the snapshots of a VM. The agent
+// asks for them for the VMs whose snapshot count says there are some.
+type SnapshotLister interface {
+	// VMSnapshots lists every snapshot of the VM. ErrNotFound for an unknown VM.
+	VMSnapshots(ctx context.Context, uuid string) (*agentv1.VmSnapshots, error)
+}

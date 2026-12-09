@@ -332,9 +332,9 @@ func newSystemHV(state lv.DomainState) *libvirt.Hypervisor {
 	return libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
 }
 
-// The XML a VM is reported with is its persistent definition, not the live one: that is what
-// an edit changes, and what shows an edit that only the next start applies.
-func TestVMIsReportedWithItsPersistentXML(t *testing.T) {
+// A running VM is reported with its live XML, and its saved definition (what an edit changes and
+// the next start uses) in inactive_xml; for a VM that is off the two are one.
+func TestVMIsReportedWithLiveAndSavedXML(t *testing.T) {
 	c := &fakeConn{dom: fakeDomain{
 		uuid: "vm-1", name: "linux-vm", state: lv.DOMAIN_RUNNING,
 		xml: "<domain>live</domain>", configXML: "<domain>config</domain>",
@@ -344,8 +344,21 @@ func TestVMIsReportedWithItsPersistentXML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vm.GetXml() != "<domain>config</domain>" {
-		t.Fatalf("xml = %q", vm.GetXml())
+	if vm.GetXml() != "<domain>live</domain>" || vm.GetInactiveXml() != "<domain>config</domain>" {
+		t.Fatalf("xml = %q, inactive = %q", vm.GetXml(), vm.GetInactiveXml())
+	}
+
+	// Off: libvirt describes the saved definition either way, so there is nothing pending.
+	c.dom.state = lv.DOMAIN_SHUTOFF
+	c.dom.xml = "<domain>config</domain>"
+	if vm, err = hv.GetVM(context.Background(), "vm-1"); err != nil || vm.GetInactiveXml() != "" || vm.GetXml() != "<domain>config</domain>" {
+		t.Fatalf("off: %v %v", vm, err)
+	}
+
+	// Running with the same XML on both sides: nothing pending.
+	c.dom.state = lv.DOMAIN_RUNNING
+	if vm, err = hv.GetVM(context.Background(), "vm-1"); err != nil || vm.GetInactiveXml() != "" {
+		t.Fatalf("same: %v %v", vm, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
 	"time"
 )
 
@@ -30,9 +31,18 @@ type Config struct {
 	// TLSServerName is the name to check the server certificate against, when it is not the
 	// host of ServerAddr (connecting by IP address, or through a tunnel). Empty: the host.
 	TLSServerName string
+	// GoodbyeReason overrides why the agent says it is leaving when it stops: reboot, poweroff,
+	// maintenance or agent_restart. Empty: find out (a reboot or power off queued in systemd).
+	GoodbyeReason string
+	// GoodbyeExpected is how long the agent says it will be away; zero means unknown.
+	GoodbyeExpected time.Duration
 	// LibvirtURI is the libvirt connection, for example qemu:///system. Empty
 	// means the platform default (see libvirt.DefaultURI).
 	LibvirtURI string
+	// DumpProfile, when set, makes the agent write what this host reports (registration and
+	// resources) as a JSON profile to that file ("-": standard output) and exit, without
+	// connecting to the server. A fake agent can then pretend to be the same kind of host.
+	DumpProfile string
 }
 
 // Defaults.
@@ -58,6 +68,7 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		TLSKey:            firstNonEmpty(getenv("SVMM_TLS_KEY"), DefaultPKIDir+"/agent.key"),
 		TLSCA:             firstNonEmpty(getenv("SVMM_TLS_CA"), DefaultPKIDir+"/ca.crt"),
 		TLSServerName:     getenv("SVMM_TLS_SERVER_NAME"),
+		GoodbyeReason:     getenv("SVMM_GOODBYE_REASON"),
 	}
 	if v := getenv("HEARTBEAT_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -75,6 +86,14 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 		cfg.UsageInterval = d
 	}
 
+	if v := getenv("SVMM_GOODBYE_EXPECTED_SECONDS"); v != "" {
+		n, err := strconv.ParseUint(v, 10, 32)
+		if err != nil {
+			return Config{}, fmt.Errorf("SVMM_GOODBYE_EXPECTED_SECONDS: not a number of seconds: %q", v)
+		}
+		cfg.GoodbyeExpected = time.Duration(n) * time.Second
+	}
+
 	fs := flag.NewFlagSet("svmm-agent", flag.ContinueOnError)
 	fs.StringVar(&cfg.ServerAddr, "server", cfg.ServerAddr, "SVMM gRPC server address")
 	fs.StringVar(&cfg.AgentID, "agent-id", cfg.AgentID, "agent ID (default svma-<hostname>)")
@@ -85,7 +104,9 @@ func Load(args []string, getenv func(string) string, hostname func() (string, er
 	fs.StringVar(&cfg.TLSKey, "tls-key", cfg.TLSKey, "agent private key (PEM)")
 	fs.StringVar(&cfg.TLSCA, "tls-ca", cfg.TLSCA, "CA that signed the server certificate (PEM); the only CA trusted")
 	fs.StringVar(&cfg.TLSServerName, "tls-server-name", cfg.TLSServerName, "name to check the server certificate against, when not the host of -server")
+	fs.StringVar(&cfg.GoodbyeReason, "goodbye-reason", cfg.GoodbyeReason, "why the agent says it is leaving when it stops: reboot, poweroff, maintenance or agent_restart (default: detect)")
 	fs.StringVar(&cfg.LibvirtURI, "libvirt-uri", cfg.LibvirtURI, "libvirt URI (default qemu:///system, qemu:///session on macOS)")
+	fs.StringVar(&cfg.DumpProfile, "dump-profile", "", "write this host's profile (what it reports to the server) as JSON to FILE (- for standard output) and exit")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}

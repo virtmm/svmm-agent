@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/virtmm/svmm-agent/internal/libvirt"
 )
@@ -124,5 +125,35 @@ func TestResourcesFailures(t *testing.T) {
 	_, err = hvRes(resConn{failNet: true, failPool: true}).Resources(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "no network driver") || !strings.Contains(err.Error(), "no storage driver") {
 		t.Fatalf("both failing: %v", err)
+	}
+}
+
+func TestResourcesNetworkDetail(t *testing.T) {
+	const xmlNet = `<network><name>lab</name><forward mode='nat'/><bridge name='virbr1'/><domain name='lab.test'/>
+<ip address='10.1.0.1' prefix='24'><dhcp><range start='10.1.0.10' end='10.1.0.99'/>
+<host mac='52:54:00:aa:bb:cc' name='db' ip='10.1.0.5'/><host mac='52:54:00:aa:bb:dd' ip='10.1.0.6'/></dhcp></ip>
+<ip family='ipv6' address='fd00:1::1' prefix='64'><dhcp><range start='fd00:1::10' end='fd00:1::ff'/></dhcp></ip></network>`
+	hv := hvRes(resConn{nets: []libvirt.NetworkInfo{{
+		Name: "lab", Active: true, XML: xmlNet,
+		Leases: []libvirt.LeaseInfo{
+			{MAC: "52:54:00:11:22:33", IP: "10.1.0.20", Hostname: "web", Expires: time.Unix(1700000000, 0)},
+			{MAC: "52:54:00:11:22:44", IP: "10.1.0.21"},
+		},
+	}}})
+	res, err := hv.Resources(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := res.GetNetworks()[0]
+	if n.GetDhcpStart() != "10.1.0.10" || n.GetDhcpEnd() != "10.1.0.99" || n.GetDomain() != "lab.test" ||
+		n.GetAddress() != "10.1.0.1/24" || n.GetIpv6Address() != "fd00:1::1/64" {
+		t.Fatalf("network = %v", n)
+	}
+	if h := n.GetStaticHosts(); len(h) != 2 || h[0].GetMac() != "52:54:00:aa:bb:cc" || h[0].GetName() != "db" || h[0].GetIp() != "10.1.0.5" {
+		t.Fatalf("static hosts = %v", h)
+	}
+	l := n.GetLeases()
+	if len(l) != 2 || l[0].GetIp() != "10.1.0.20" || l[0].GetHostname() != "web" || l[0].GetExpiresAt() != 1700000000 || l[1].GetExpiresAt() != 0 {
+		t.Fatalf("leases = %v", l)
 	}
 }

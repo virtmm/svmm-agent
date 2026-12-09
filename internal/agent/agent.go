@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -52,6 +53,10 @@ type Options struct {
 	// Hypervisor is what the agent reports and controls. Nil means no hypervisor
 	// access: only heartbeats and ping work, other commands answer "unsupported".
 	Hypervisor hypervisor.Hypervisor
+	// Goodbye says why the agent is stopping, called when it closes the stream on purpose (the
+	// context given to Run ends). Nil: an agent restart. The goodbye is announced to the server
+	// just before the stream is closed, so it can tell an announced absence from a crash.
+	Goodbye func() *agentv1.Goodbye
 	// CommandTimeout bounds one command. Zero uses commands.DefaultTimeout.
 	CommandTimeout time.Duration
 	// Insecure says the channel has no TLS: that is logged at every connection attempt.
@@ -138,14 +143,28 @@ func (s *sender) closeSend() error {
 }
 
 // session runs one stream until it fails or ctx is cancelled.
-func (a *Agent) session(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
+func (a *Agent) session(parent context.Context) error {
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
-	st, err := a.client.Connect(ctx)
+	// The stream outlives ctx for a moment, so that a goodbye can still be sent when the agent is
+	// stopped; it is cancelled when the session ends. Until the stream is open it follows ctx, so
+	// a stop is not held up by a server that does not answer.
+	streamCtx, cancelStream := context.WithCancel(context.WithoutCancel(parent))
+	defer cancelStream()
+	var open atomic.Bool
+	stop := context.AfterFunc(ctx, func() {
+		if !open.Load() {
+			cancelStream()
+		}
+	})
+	defer stop()
+
+	st, err := a.client.Connect(streamCtx)
 	if err != nil {
 		return err
 	}
+	open.Store(true)
 	out := &sender{s: st}
 	a.opts.Logger.Info("connected to server", zap.String("source", a.Source()))
 
@@ -178,7 +197,9 @@ func (a *Agent) session(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			_ = out.closeSend()
+			if a.farewell(out) {
+				_ = out.closeSend()
+			}
 			return ctx.Err()
 		case err := <-recvErr:
 			return err
@@ -352,7 +373,41 @@ func (a *Agent) announce(ctx context.Context, out *sender) error {
 	if err != nil {
 		return err
 	}
-	return out.send(done)
+	if err := out.send(done); err != nil {
+		return err
+	}
+	// Then the snapshots of the VMs that have some, once the server knows the VMs.
+	for _, vm := range vms {
+		if vm.GetSnapshotCount() == 0 {
+			continue
+		}
+		if _, err := a.sendSnapshots(ctx, out, vm.GetUuid()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sendSnapshots sends the whole list of snapshots of one VM. A VM whose snapshots cannot be read
+// is logged and reported as not done (false); only a lost stream is an error.
+func (a *Agent) sendSnapshots(ctx context.Context, out *sender, uuid string) (bool, error) {
+	lister, ok := a.hypervis.(hypervisor.SnapshotLister)
+	if !ok {
+		return false, nil
+	}
+	snaps, err := lister.VMSnapshots(ctx, uuid)
+	if err != nil {
+		a.opts.Logger.Warn("cannot read snapshots", zap.String("vm", uuid), zap.Error(err))
+		return false, nil
+	}
+	ev, err := events.NewVMSnapshots(a.Source(), snaps, time.Now())
+	if err != nil {
+		return false, err
+	}
+	if err := out.send(ev); err != nil {
+		return false, fmt.Errorf("%w: %v", errSend, err)
+	}
+	return true, nil
 }
 
 // receive reads events from the server. Commands are executed one at a time and
@@ -486,6 +541,7 @@ func (a *Agent) reportResources(ctx context.Context, out *sender) error {
 // quicker, but a poll also sees what libvirt gives no event for (autostart, snapshots).
 func (a *Agent) vmWatcher() func(context.Context, *sender) error {
 	known := map[string][]byte{}
+	snapshots := map[string]uint32{} // snapshot count the server was last given the list for
 	marshal := proto.MarshalOptions{Deterministic: true}
 	return func(ctx context.Context, out *sender) error {
 		vms, err := a.hypervis.ListVMs(ctx)
@@ -496,8 +552,7 @@ func (a *Agent) vmWatcher() func(context.Context, *sender) error {
 		seen := make(map[string]bool, len(vms))
 		for _, vm := range vms {
 			seen[vm.GetUuid()] = true
-			vm.Change = agentv1.Vm_CHANGE_UNSPECIFIED
-			state, err := marshal.Marshal(vm)
+			state, err := fingerprint(marshal, vm)
 			if err != nil {
 				return err
 			}
@@ -517,6 +572,15 @@ func (a *Agent) vmWatcher() func(context.Context, *sender) error {
 				return fmt.Errorf("%w: %v", errSend, err)
 			}
 			known[vm.GetUuid()] = state
+			if vm.GetSnapshotCount() != snapshots[vm.GetUuid()] {
+				done, err := a.sendSnapshots(ctx, out, vm.GetUuid())
+				if err != nil {
+					return err
+				}
+				if done {
+					snapshots[vm.GetUuid()] = vm.GetSnapshotCount()
+				}
+			}
 		}
 		for uuid := range known {
 			if seen[uuid] {
@@ -530,9 +594,18 @@ func (a *Agent) vmWatcher() func(context.Context, *sender) error {
 				return fmt.Errorf("%w: %v", errSend, err)
 			}
 			delete(known, uuid)
+			delete(snapshots, uuid)
 		}
 		return nil
 	}
+}
+
+// fingerprint is what the watcher compares: the VM as it would be sent, without the time it was
+// read (which differs on every pass) and without the kind of change.
+func fingerprint(m proto.MarshalOptions, vm *agentv1.Vm) ([]byte, error) {
+	c := proto.Clone(vm).(*agentv1.Vm)
+	c.ObservedAt, c.Change = nil, agentv1.Vm_CHANGE_UNSPECIFIED
+	return m.Marshal(c)
 }
 
 // wakeDelay lets a burst of libvirt events (a VM starting sends several) become one comparison.

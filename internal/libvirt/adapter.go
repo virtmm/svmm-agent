@@ -327,6 +327,13 @@ func (c *realConn) ListNetworks() ([]NetworkInfo, error) {
 		info.Persistent, _ = n.IsPersistent()
 		info.Autostart, _ = n.GetAutostart()
 		info.XML, _ = n.GetXMLDesc(0)
+		if info.Active {
+			if leases, err := n.GetDHCPLeases(); err == nil {
+				for _, l := range leases {
+					info.Leases = append(info.Leases, LeaseInfo{MAC: l.Mac, IP: l.IPaddr, Hostname: l.Hostname, Expires: l.ExpiryTime})
+				}
+			}
+		}
 		_ = n.Free()
 		out = append(out, info)
 	}
@@ -603,4 +610,48 @@ func (c *realConn) CloneVolume(pool, name, newPool, newName, format string) (str
 	}
 	defer func() { _ = vol.Free() }()
 	return vol.GetPath()
+}
+
+// Autostart, Persistent, MaxMemory, Vcpus, SnapshotCount and Snapshots make realDomain a
+// domainDetails.
+func (d *realDomain) Autostart() (bool, error)   { return d.GetAutostart() }
+func (d *realDomain) Persistent() (bool, error)  { return d.IsPersistent() }
+func (d *realDomain) MaxMemory() (uint64, error) { return d.GetMaxMemory() }
+
+func (d *realDomain) Vcpus(live, maximum bool) (int, error) {
+	flags := lv.DOMAIN_VCPU_CONFIG
+	if live {
+		flags = lv.DOMAIN_VCPU_LIVE
+	}
+	if maximum {
+		flags |= lv.DOMAIN_VCPU_MAXIMUM
+	}
+	n, err := d.GetVcpusFlags(flags)
+	return int(n), err
+}
+
+func (d *realDomain) SnapshotCount() (int, error) { return d.SnapshotNum(0) }
+
+func (d *realDomain) Snapshots() ([]SnapshotInfo, error) {
+	snaps, err := d.ListAllSnapshots(0)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SnapshotInfo, 0, len(snaps))
+	for i := range snaps {
+		s := &snaps[i]
+		info := SnapshotInfo{}
+		info.Name, _ = s.GetName()
+		info.XML, _ = s.GetXMLDesc(0)
+		info.Current, _ = s.IsCurrent(0)
+		_ = s.Free()
+		out = append(out, info)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out, nil
+}
+
+// CellsFreeMemory makes realConn a cellsConn: the free memory of NUMA cells, in bytes.
+func (c *realConn) CellsFreeMemory(start, max int) ([]uint64, error) {
+	return c.GetCellsFreeMemory(start, max)
 }

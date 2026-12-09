@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
+	lv "libvirt.org/go/libvirt"
 	"libvirt.org/go/libvirtxml"
 )
 
@@ -16,6 +18,15 @@ type NetworkInfo struct {
 	Active, Persistent, Autostart bool
 	// XML is the network's definition.
 	XML string
+	// Leases are the DHCP leases of an active network; empty when it has none or libvirt could not say.
+	Leases []LeaseInfo
+}
+
+// LeaseInfo is one DHCP lease of a virtual network.
+type LeaseInfo struct {
+	MAC, IP, Hostname string
+	// Expires is the end of the lease; the zero time when it does not end.
+	Expires time.Time
 }
 
 // PoolInfo is what libvirt says about one storage pool.
@@ -48,6 +59,7 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 	}
 	out := &agentv1.HostResources{}
 	out.Interfaces = hostInterfaces(sysClassNet, interfaceAddrs)
+	out.Topology = h.hostTopology(c, h.capsXML(c), h.nodeInfo(c))
 	// Best effort: a host without the node device driver still reports the rest.
 	if descrs, err := c.ListNodeDevices(); err == nil {
 		for _, x := range descrs {
@@ -56,6 +68,7 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 			}
 		}
 	}
+	markAssignable(out.Devices, h.sysRoot, interfaceAddrs)
 	for _, n := range nets {
 		out.Networks = append(out.Networks, network(n))
 	}
@@ -68,6 +81,13 @@ func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) 
 func network(n NetworkInfo) *agentv1.HostResources_Network {
 	out := &agentv1.HostResources_Network{
 		Name: n.Name, Uuid: n.UUID, Active: n.Active, Persistent: n.Persistent, Autostart: n.Autostart,
+	}
+	for _, l := range n.Leases {
+		lease := &agentv1.HostResources_Lease{Mac: l.MAC, Ip: l.IP, Hostname: l.Hostname}
+		if !l.Expires.IsZero() {
+			lease.ExpiresAt = l.Expires.Unix()
+		}
+		out.Leases = append(out.Leases, lease)
 	}
 	var def libvirtxml.Network
 	if def.Unmarshal(n.XML) != nil {
@@ -82,13 +102,30 @@ func network(n NetworkInfo) *agentv1.HostResources_Network {
 			out.ForwardMode = "nat" // libvirt's default for a <forward/> without a mode
 		}
 	}
+	if def.Domain != nil {
+		out.Domain = def.Domain.Name
+	}
 	for _, ip := range def.IPs {
+		v6 := ip.Family == "ipv6"
 		if ip.DHCP != nil {
 			out.Dhcp = true
+			if !v6 && out.DhcpStart == "" && len(ip.DHCP.Ranges) > 0 {
+				out.DhcpStart, out.DhcpEnd = ip.DHCP.Ranges[0].Start, ip.DHCP.Ranges[0].End
+			}
+			for _, h := range ip.DHCP.Hosts {
+				out.StaticHosts = append(out.StaticHosts, &agentv1.HostResources_HostEntry{Mac: h.MAC, Name: h.Name, Ip: h.IP})
+			}
 		}
-		if out.Address == "" && ip.Address != "" {
+		switch {
+		case v6 && out.Ipv6Address == "":
+			out.Ipv6Address = cidr(ip)
+		case !v6 && out.Address == "" && ip.Address != "":
 			out.Address = cidr(ip)
 		}
+	}
+	// A network with no IPv4 address shows its IPv6 one as its address, as before.
+	if out.Address == "" {
+		out.Address = out.Ipv6Address
 	}
 	return out
 }
@@ -150,4 +187,19 @@ func poolSource(def libvirtxml.StoragePool) string {
 		return s.Dir.Path
 	}
 	return ""
+}
+
+// capsXML and nodeInfo are the best-effort reads the topology needs: a connection that cannot
+// answer leaves the topology out.
+func (h *Hypervisor) capsXML(c Conn) string {
+	caps, _ := c.GetCapabilities()
+	return caps
+}
+
+func (h *Hypervisor) nodeInfo(c Conn) *lv.NodeInfo {
+	info, err := c.GetNodeInfo()
+	if err != nil {
+		return nil
+	}
+	return info
 }
