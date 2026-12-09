@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"math"
 	"net"
@@ -67,7 +68,6 @@ var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
 // New creates the fake machine: every third VM starts shut off, the rest run.
 func New(cfg Config) *Hypervisor {
 	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}, volumes: fakeVolumes()}
-	defer h.applyProfile()
 	h.nets = []*agentv1.HostResources_Network{
 		{
 			Name: "default", Uuid: cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
@@ -78,6 +78,7 @@ func New(cfg Config) *Hypervisor {
 		},
 		{Name: "isolated", Uuid: cfg.HostUUID + "-net-isolated", Persistent: true, Bridge: "virbr1", Address: "10.10.0.1/24"},
 	}
+	h.applyProfile()
 	now := time.Now()
 	for i := 0; i < cfg.VMs; i++ {
 		vm := h.newVM(i, now)
@@ -113,9 +114,9 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
   <vcpu>%d</vcpu>
   <os><type arch="x86_64">hvm</type></os>
   <devices>
-    <interface type="network"><mac address="%s"/><source network="default"/></interface>
+    <interface type="network"><mac address="%s"/><source network="%s"/></interface>
   </devices>
-</domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4, macFor(i)),
+</domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4, h.vmMAC(i), h.firstNetwork()),
 		ObservedAt: timestamppb.New(now),
 	}
 	if i == 0 {
@@ -768,8 +769,30 @@ func (h *Hypervisor) ChangeInterface(_ context.Context, cmd *agentv1.ChangeInter
 	return nil
 }
 
-// macFor is the MAC address of the first NIC of the i-th made-up VM.
-func macFor(i int) string { return fmt.Sprintf("52:54:00:00:00:%02x", i+1) }
+// vmMAC is the MAC address of the first NIC of the i-th made-up VM. It depends on the host, so
+// two fake hosts never have two VMs with one address.
+func (h *Hypervisor) vmMAC(i int) string {
+	sum := fnv.New32a()
+	_, _ = sum.Write([]byte(h.cfg.HostUUID))
+	s := sum.Sum32()
+	return fmt.Sprintf("52:54:00:%02x:%02x:%02x", byte(s>>8), byte(s), i+1)
+}
+
+// subnet is the third octet of the guests' addresses (192.168.N.x): a different one for each fake
+// host, so the guests of two hosts of one cluster do not share an address.
+func (h *Hypervisor) subnet() int {
+	sum := fnv.New32a()
+	_, _ = sum.Write([]byte(h.cfg.HostUUID))
+	return 100 + int(sum.Sum32()%100)
+}
+
+// firstNetwork is the network the made-up VMs use: the first one of the machine.
+func (h *Hypervisor) firstNetwork() string {
+	if len(h.nets) > 0 {
+		return h.nets[0].GetName()
+	}
+	return "default"
+}
 
 // Addresses reports one address for every running VM, each from a different source in turn
 // (guest agent, DHCP lease, ARP), so the UI shows all three.
@@ -787,9 +810,9 @@ func (h *Hypervisor) Addresses(context.Context) (*agentv1.VmAddresses, error) {
 			prefix = 0
 		}
 		out.Vms = append(out.Vms, &agentv1.VmAddresses_Vm{VmUuid: uuid, Interfaces: []*agentv1.VmAddresses_Interface{{
-			Name: "eth0", Mac: macFor(i),
+			Name: "eth0", Mac: h.vmMAC(i),
 			Addresses: []*agentv1.VmAddresses_Address{{
-				Ip: fmt.Sprintf("192.168.122.%d", 10+i), Prefix: prefix, Family: "ipv4", Source: src,
+				Ip: fmt.Sprintf("192.168.%d.%d", h.subnet(), 10+i), Prefix: prefix, Family: "ipv4", Source: src,
 			}},
 		}}})
 	}

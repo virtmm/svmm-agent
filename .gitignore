@@ -1,1 +1,3 @@
 bin/
+/svmm-agent
+/svmm-fake-agent

@@ -2,6 +2,7 @@ package fake_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/virtmm/svmm-agent/internal/fake"
@@ -85,5 +86,22 @@ func TestProfileSessionAndMalformedMAC(t *testing.T) {
 	}
 	if reg.GetHost().GetNics()[0].GetMac() != "weird" {
 		t.Fatal("a MAC that is not one is left alone")
+	}
+}
+
+func TestVMsOfDifferentHostsDoNotShareAddressesAndUseTheProfileNetwork(t *testing.T) {
+	a, b := host("a"), host("b")
+	va, _ := a.ListVMs(context.Background())
+	vb, _ := b.ListVMs(context.Background())
+	if va[0].GetXml() == vb[0].GetXml() {
+		t.Fatal("two hosts made the same VM definition")
+	}
+	if want := `<source network="lab"/>`; !strings.Contains(va[0].GetXml(), want) {
+		t.Fatalf("VM does not use the network of the profile:\n%s", va[0].GetXml())
+	}
+	adA, _ := a.Addresses(context.Background())
+	adB, _ := b.Addresses(context.Background())
+	if len(adA.GetVms()) == 0 || adA.GetVms()[0].GetInterfaces()[0].GetAddresses()[0].GetIp() == adB.GetVms()[0].GetInterfaces()[0].GetAddresses()[0].GetIp() {
+		t.Fatalf("addresses collide: %v %v", adA, adB)
 	}
 }
