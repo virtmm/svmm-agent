@@ -127,8 +127,9 @@ codes; `internal/agent` wires it to the stream.
 
 ## Developing against a local svmm-proto
 
-`go.mod` has a `replace` pointing at `../svmm-proto`. Remove it and pin a release tag
-before publishing.
+`go.mod` pins a release tag of `svmm-proto` (`v0.1.0`), never `main`. To work on the contract at the same
+time, use a `go.work` file outside version control (`go work init . ../svmm-proto`) instead of a
+`replace`; after tagging a new proto release, `go get github.com/virtmm/svmm-proto@vX.Y.Z`.
 
 ## License
 
