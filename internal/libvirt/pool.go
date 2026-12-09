@@ -8,6 +8,7 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/progress"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
@@ -65,7 +66,7 @@ func (h *Hypervisor) CreatePool(_ context.Context, cmd *agentv1.CreatePoolComman
 // Start, stop and autostart are idempotent. Delete stops an active pool first and is
 // refused with ErrInvalidState while a VM has a disk in the pool; with deleteVolumes the
 // volumes are deleted before the pool is removed.
-func (h *Hypervisor) PoolAction(_ context.Context, name string, action agentv1.PoolActionCommand_Action, deleteVolumes bool) error {
+func (h *Hypervisor) PoolAction(ctx context.Context, name string, action agentv1.PoolActionCommand_Action, deleteVolumes bool) error {
 	c, err := h.connection()
 	if err != nil {
 		return err
@@ -104,12 +105,12 @@ func (h *Hypervisor) PoolAction(_ context.Context, name string, action agentv1.P
 		}
 		return p.Refresh()
 	case agentv1.PoolActionCommand_ACTION_DELETE:
-		return deletePool(c, p, name, active, deleteVolumes)
+		return deletePool(ctx, c, p, name, active, deleteVolumes)
 	}
 	return hypervisor.ErrUnsupported
 }
 
-func deletePool(c Conn, p StoragePool, name string, active, deleteVolumes bool) error {
+func deletePool(ctx context.Context, c Conn, p StoragePool, name string, active, deleteVolumes bool) error {
 	target, err := p.TargetPath()
 	if err != nil {
 		return err
@@ -119,18 +120,22 @@ func deletePool(c Conn, p StoragePool, name string, active, deleteVolumes bool) 
 		return fmt.Errorf("checking the VMs that use the pool: %w", err)
 	}
 	if vm != "" {
-		return fmt.Errorf("%w: VM %q has a disk in the pool", hypervisor.ErrInvalidState, vm)
+		return fmt.Errorf("%w: VM %q has a disk in the pool", hypervisor.ErrInUse, vm)
 	}
+	seq := progress.NewSequence(ctx, btoi(deleteVolumes && active)+btoi(active)+1)
 	if deleteVolumes && active {
+		seq.Next("volumes", "Deleting the volumes of the pool")
 		if err := p.DeleteVolumes(); err != nil {
 			return err
 		}
 	}
 	if active {
+		seq.Next("stop", "Stopping the pool")
 		if err := p.Stop(); err != nil {
 			return err
 		}
 	}
+	seq.Next("undefine", "Removing the pool")
 	return p.Undefine()
 }
 

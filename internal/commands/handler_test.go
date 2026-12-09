@@ -214,6 +214,13 @@ func TestHypervisorErrorsMapToErrorCodes(t *testing.T) {
 		{hypervisor.ErrNotFound, agentv1.CommandResult_ERROR_CODE_NOT_FOUND},
 		{hypervisor.ErrUnsupported, agentv1.CommandResult_ERROR_CODE_UNSUPPORTED},
 		{context.DeadlineExceeded, agentv1.CommandResult_ERROR_CODE_TIMEOUT},
+		{context.Canceled, agentv1.CommandResult_ERROR_CODE_CANCELLED},
+		{fmt.Errorf("volume x: %w", hypervisor.ErrAlreadyExists), agentv1.CommandResult_ERROR_CODE_ALREADY_EXISTS},
+		{hypervisor.ErrInUse, agentv1.CommandResult_ERROR_CODE_IN_USE},
+		{hypervisor.ErrBusy, agentv1.CommandResult_ERROR_CODE_BUSY},
+		{hypervisor.ErrNoSpace, agentv1.CommandResult_ERROR_CODE_NO_SPACE},
+		{hypervisor.ErrPermissionDenied, agentv1.CommandResult_ERROR_CODE_PERMISSION_DENIED},
+		{hypervisor.ErrInvalidState, agentv1.CommandResult_ERROR_CODE_INVALID_STATE},
 		{errors.New("libvirt exploded"), agentv1.CommandResult_ERROR_CODE_HYPERVISOR_ERROR},
 	}
 	for _, c := range cases {
@@ -754,5 +761,47 @@ func TestChangeVolumeCommand(t *testing.T) {
 	m.err = hypervisor.ErrNotFound
 	if out := h.Handle(ctx, ev); out.Result.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NOT_FOUND || out.Volumes != "" || out.Resources {
 		t.Fatalf("failure: %+v", out)
+	}
+}
+
+// classifying is a hypervisor that reads its own errors, as the libvirt one does.
+type classifying struct {
+	mock
+}
+
+func (c *classifying) ClassifyError(err error) error {
+	if err.Error() == "disk is full" {
+		return hypervisor.Mark(hypervisor.ErrNoSpace, err)
+	}
+	return err
+}
+
+func TestAHypervisorThatClassifiesItsErrorsGivesTheServerACode(t *testing.T) {
+	h := commands.New(&classifying{mock{err: errors.New("disk is full")}}, 0)
+	ev, _ := events.NewStartVM("vm-1", time.Now())
+	res := h.Handle(context.Background(), ev).Result
+	if res.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_NO_SPACE || res.GetMessage() != "disk is full" {
+		t.Fatalf("result = %v", res)
+	}
+
+	// An error it does not know stays a general hypervisor error.
+	h = commands.New(&classifying{mock{err: errors.New("odd")}}, 0)
+	res = h.Handle(context.Background(), ev).Result
+	if res.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_HYPERVISOR_ERROR {
+		t.Fatalf("result = %v", res)
+	}
+}
+
+func TestMarkKeepsTheTextAndSetsTheKind(t *testing.T) {
+	base := errors.New("boom")
+	m := hypervisor.Mark(hypervisor.ErrBusy, base)
+	if !errors.Is(m, hypervisor.ErrBusy) || !errors.Is(m, base) || m.Error() != "boom" {
+		t.Fatalf("marked = %v", m)
+	}
+	if hypervisor.Mark(hypervisor.ErrBusy, nil) != nil {
+		t.Fatal("nil was marked")
+	}
+	if again := hypervisor.Mark(hypervisor.ErrBusy, m); again != m {
+		t.Fatal("an error of that kind was wrapped again")
 	}
 }

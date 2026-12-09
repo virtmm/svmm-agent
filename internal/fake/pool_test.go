@@ -104,7 +104,7 @@ func TestFakeChangeDiskFilesystemAndVolume(t *testing.T) {
 	if err := h.ChangeDisk(ctx, add); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.ChangeDisk(ctx, add); !errors.Is(err, hypervisor.ErrInvalidState) {
+	if err := h.ChangeDisk(ctx, add); !errors.Is(err, hypervisor.ErrAlreadyExists) {
 		t.Fatalf("duplicate volume = %v", err)
 	}
 	for name, cmd := range map[string]*agentv1.ChangeDiskCommand{
@@ -172,7 +172,7 @@ func TestFakeChangeDiskFilesystemAndVolume(t *testing.T) {
 	if p, err := h.ChangeVolume(ctx, clone); err != nil || p != "/isos/c" {
 		t.Fatalf("clone %q %v", p, err)
 	}
-	if _, err := h.ChangeVolume(ctx, clone); !errors.Is(err, hypervisor.ErrInvalidState) {
+	if _, err := h.ChangeVolume(ctx, clone); !errors.Is(err, hypervisor.ErrAlreadyExists) {
 		t.Fatalf("clone twice = %v", err)
 	}
 	clone.NewPool = "nope"

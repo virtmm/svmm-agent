@@ -572,3 +572,76 @@ func TestListVolumesAnswersThenReportsThePool(t *testing.T) {
 		t.Fatalf("after delete = %v, %v", vols, err)
 	}
 }
+
+func TestALongCommandSendsProgressBeforeItsResult(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1, CopyTime: 50 * time.Millisecond})
+	if _, err := hv.ChangeVolume(context.Background(), &agentv1.ChangeVolumeCommand{
+		Op: agentv1.ChangeVolumeCommand_OP_CREATE, Pool: "default", Name: "big.qcow2", Format: "qcow2", CapacityBytes: 10 << 30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 1)
+	nextEvent(t, srv.got) // heartbeat
+
+	clone, _ := events.NewChangeVolume(&agentv1.ChangeVolumeCommand{
+		Op: agentv1.ChangeVolumeCommand_OP_CLONE, Pool: "default", Name: "big.qcow2", NewName: "copy.qcow2",
+	}, time.Now())
+	srv.cmds <- clone
+
+	var progressed []*agentv1.CommandProgress
+	for {
+		ev := nextEvent(t, srv.got)
+		if ev.GetType() == events.TypeCommandProgress {
+			if events.CorrelationID(ev) != clone.GetId() {
+				t.Fatalf("progress belongs to %q, not the command", events.CorrelationID(ev))
+			}
+			p, err := events.ParseCommandProgress(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			progressed = append(progressed, p)
+			continue
+		}
+		res, err := events.ParseCommandResult(ev)
+		if err != nil || res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+			t.Fatalf("result = %v %v", res, err)
+		}
+		break
+	}
+	if len(progressed) == 0 {
+		t.Fatal("no progress came before the result")
+	}
+	p := progressed[0]
+	if p.GetStep() != "copying" || p.GetBytesTotal() != 10<<30 || p.Percent == nil {
+		t.Fatalf("progress = %v", p)
+	}
+}
+
+func TestACommandThatFailsKeepsItsErrorCode(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1})
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 1)
+	nextEvent(t, srv.got) // heartbeat
+
+	create := &agentv1.ChangeVolumeCommand{Op: agentv1.ChangeVolumeCommand_OP_CREATE, Pool: "default", Name: "dup.qcow2", Format: "qcow2", CapacityBytes: 1 << 30}
+	for i := 0; i < 2; i++ {
+		cmd, _ := events.NewChangeVolume(create, time.Now())
+		srv.cmds <- cmd
+		var res *agentv1.CommandResult
+		for res == nil {
+			ev := nextEvent(t, srv.got)
+			if r, err := events.ParseCommandResult(ev); err == nil {
+				res = r
+			}
+		}
+		if i == 0 && res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+			t.Fatalf("first create = %v", res)
+		}
+		if i == 1 && res.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_ALREADY_EXISTS {
+			t.Fatalf("second create = %v", res)
+		}
+	}
+}

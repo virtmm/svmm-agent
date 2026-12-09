@@ -10,6 +10,7 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/progress"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
@@ -27,11 +28,11 @@ func (h *Hypervisor) DefineVM(_ context.Context, domXML string, start bool) (hyp
 	if err != nil {
 		return hypervisor.VMRef{}, err
 	}
-	return defineAndStart(c, domXML, start)
+	return defineAndStart(nil, c, domXML, start)
 }
 
 // CreateVM builds the XML from spec, makes the disk volume and defines the VM.
-func (h *Hypervisor) CreateVM(_ context.Context, spec *agentv1.VmSpec, start bool) (hypervisor.VMRef, error) {
+func (h *Hypervisor) CreateVM(ctx context.Context, spec *agentv1.VmSpec, start bool) (hypervisor.VMRef, error) {
 	if err := domainxml.Validate(spec); err != nil {
 		return hypervisor.VMRef{}, err
 	}
@@ -49,12 +50,15 @@ func (h *Hypervisor) CreateVM(_ context.Context, spec *agentv1.VmSpec, start boo
 	// Refuse a name that is taken before creating anything.
 	if d, err := c.LookupDomainByName(spec.GetName()); err == nil {
 		_ = d.Free()
-		return hypervisor.VMRef{}, fmt.Errorf("%w: a VM named %q already exists", domainxml.ErrInvalidSpec, spec.GetName())
+		return hypervisor.VMRef{}, fmt.Errorf("%w: a VM named %q", hypervisor.ErrAlreadyExists, spec.GetName())
 	}
 
+	steps := 1 + btoi(domainxml.NewDisk(spec)) + btoi(start)
+	seq := progress.NewSequence(ctx, steps)
 	diskPath, created, pool := "", false, domainxml.Pool(spec)
 	switch {
 	case domainxml.NewDisk(spec):
+		seq.Next("disk", "Creating the disk in pool "+pool)
 		diskPath, err = c.CreateVolume(pool, domainxml.VolumeName(spec), domainxml.VolumeFormat(spec), domainxml.VolumeSize(spec))
 		if err != nil {
 			return hypervisor.VMRef{}, fmt.Errorf("create disk in pool %q: %w", pool, err)
@@ -64,10 +68,11 @@ func (h *Hypervisor) CreateVM(_ context.Context, spec *agentv1.VmSpec, start boo
 		diskPath = spec.GetDisk().GetPath()
 	}
 
+	seq.Next("define", "Defining the VM")
 	domXML, err := domainxml.Build(spec, host, diskPath)
 	if err == nil {
 		var ref hypervisor.VMRef
-		ref, err = defineAndStart(c, domXML, start)
+		ref, err = defineAndStart(seq, c, domXML, start)
 		if ref.UUID != "" {
 			return ref, err
 		}
@@ -79,8 +84,16 @@ func (h *Hypervisor) CreateVM(_ context.Context, spec *agentv1.VmSpec, start boo
 	return hypervisor.VMRef{}, err
 }
 
+// btoi is 1 for true: the number of steps a choice adds.
+func btoi(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 // defineAndStart defines the domain, then starts it on request.
-func defineAndStart(c Conn, domXML string, start bool) (hypervisor.VMRef, error) {
+func defineAndStart(seq *progress.Sequence, c Conn, domXML string, start bool) (hypervisor.VMRef, error) {
 	d, err := c.DefineDomain(domXML)
 	if err != nil {
 		return hypervisor.VMRef{}, err
@@ -93,6 +106,7 @@ func defineAndStart(c Conn, domXML string, start bool) (hypervisor.VMRef, error)
 	name, _ := d.Name()
 	ref := hypervisor.VMRef{UUID: uuid, Name: name}
 	if start {
+		seq.Next("start", "Starting the VM")
 		if err := d.Create(); err != nil {
 			return ref, fmt.Errorf("defined, but could not start: %w", err)
 		}

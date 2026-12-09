@@ -94,11 +94,11 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 	case events.TypeStopVM:
 		out.Result, out.ChangedVM = h.stop(ctx, ev)
 	case events.TypeRebootVM:
-		out.Result, out.ChangedVM = vmAction(ctx, ev, "reboot_vm", events.ParseRebootVM, h.hv.RebootVM)
+		out.Result, out.ChangedVM = vmAction(ctx, ev, "reboot_vm", events.ParseRebootVM, h.hv.RebootVM, h.fromError)
 	case events.TypePauseVM:
-		out.Result, out.ChangedVM = vmAction(ctx, ev, "pause_vm", events.ParsePauseVM, h.hv.PauseVM)
+		out.Result, out.ChangedVM = vmAction(ctx, ev, "pause_vm", events.ParsePauseVM, h.hv.PauseVM, h.fromError)
 	case events.TypeResumeVM:
-		out.Result, out.ChangedVM = vmAction(ctx, ev, "resume_vm", events.ParseResumeVM, h.hv.ResumeVM)
+		out.Result, out.ChangedVM = vmAction(ctx, ev, "resume_vm", events.ParseResumeVM, h.hv.ResumeVM, h.fromError)
 	case events.TypeOpenConsole:
 		out.Result, out.Console = h.openConsole(ctx, ev)
 	case events.TypeDefineVM:
@@ -155,7 +155,7 @@ func (h *Handler) start(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*age
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "start_vm needs a vm_uuid"), ""
 	}
 	if err := h.hv.StartVM(ctx, cmd.GetVmUuid()); err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()
 }
@@ -166,7 +166,7 @@ func (h *Handler) stop(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*agen
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "stop_vm needs a vm_uuid"), ""
 	}
 	if err := h.hv.StopVM(ctx, cmd.GetVmUuid(), cmd.GetForce()); err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()
 }
@@ -186,7 +186,7 @@ func (h *Handler) deleteVolume(ctx context.Context, ev *cloudeventsv1.CloudEvent
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "delete_volume needs a pool and a volume name"), ""
 	}
 	if err := h.hv.DeleteVolume(ctx, cmd.GetPool(), cmd.GetName()); err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	return success(), cmd.GetPool()
 }
@@ -197,7 +197,7 @@ func (h *Handler) changeMedia(ctx context.Context, ev *cloudeventsv1.CloudEvent)
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_media needs a vm_uuid and a drive"), ""
 	}
 	if err := h.hv.ChangeMedia(ctx, cmd.GetVmUuid(), cmd.GetTarget(), cmd.GetPath()); err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()
 }
@@ -212,7 +212,7 @@ func (h *Handler) deleteVM(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*
 	deleted, err := h.hv.DeleteVM(ctx, cmd.GetVmUuid(), cmd.GetRemoveStorage(), cmd.GetRemovePaths())
 	res := success()
 	if err != nil {
-		res = fromError(err)
+		res = h.fromError(err)
 	}
 	res.Data = map[string]string{
 		"vm_uuid": cmd.GetVmUuid(),
@@ -235,13 +235,14 @@ func vmAction[T uuidCommand](
 	ctx context.Context, ev *cloudeventsv1.CloudEvent, name string,
 	parse func(*cloudeventsv1.CloudEvent) (T, error),
 	do func(context.Context, string) error,
+	fail func(error) *agentv1.CommandResult,
 ) (*agentv1.CommandResult, string) {
 	cmd, err := parse(ev)
 	if err != nil || cmd.GetVmUuid() == "" {
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, name+" needs a vm_uuid"), ""
 	}
 	if err := do(ctx, cmd.GetVmUuid()); err != nil {
-		return fromError(err), ""
+		return fail(err), ""
 	}
 	return success(), cmd.GetVmUuid()
 }
@@ -257,7 +258,7 @@ func (h *Handler) openConsole(ctx context.Context, ev *cloudeventsv1.CloudEvent)
 	case agentv1.OpenConsoleCommand_KIND_VNC:
 		ep, err := h.hv.VNCEndpoint(ctx, cmd.GetVmUuid())
 		if err != nil {
-			return fromError(err), nil
+			return h.fromError(err), nil
 		}
 		return success(), &Console{
 			SessionKey: cmd.GetSessionKey(),
@@ -268,7 +269,7 @@ func (h *Handler) openConsole(ctx context.Context, ev *cloudeventsv1.CloudEvent)
 		// Opened now so that "ok" means the console really is there and free.
 		stream, err := h.hv.SerialConsole(ctx, cmd.GetVmUuid())
 		if err != nil {
-			return fromError(err), nil
+			return h.fromError(err), nil
 		}
 		return success(), &Console{
 			SessionKey: cmd.GetSessionKey(),
@@ -285,7 +286,7 @@ func (h *Handler) fullRefresh(ctx context.Context, ev *cloudeventsv1.CloudEvent)
 	}
 	// Fail now, in the result, if there is nothing to report.
 	if _, err := h.hv.Registration(ctx); err != nil {
-		return fromError(err), false
+		return h.fromError(err), false
 	}
 	return success(), true
 }
@@ -298,12 +299,29 @@ func failure(code agentv1.CommandResult_ErrorCode, msg string) *agentv1.CommandR
 	return &agentv1.CommandResult{Status: agentv1.CommandResult_STATUS_ERROR, ErrorCode: code, Message: msg}
 }
 
-func fromError(err error) *agentv1.CommandResult {
+// fromError turns what the hypervisor returned into the result the server reads: an error code
+// it can act on, and the text for people. A hypervisor that can read its own errors
+// (hypervisor.Classifier) marks them first, so libvirt's "already exists" or "no space left"
+// arrive as such and not as a general hypervisor error.
+func (h *Handler) fromError(err error) *agentv1.CommandResult {
+	if c, ok := h.hv.(hypervisor.Classifier); ok {
+		err = c.ClassifyError(err)
+	}
 	switch {
 	case errors.Is(err, domainxml.ErrInvalidSpec):
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, err.Error())
 	case errors.Is(err, hypervisor.ErrNotFound):
 		return failure(agentv1.CommandResult_ERROR_CODE_NOT_FOUND, err.Error())
+	case errors.Is(err, hypervisor.ErrAlreadyExists):
+		return failure(agentv1.CommandResult_ERROR_CODE_ALREADY_EXISTS, err.Error())
+	case errors.Is(err, hypervisor.ErrInUse):
+		return failure(agentv1.CommandResult_ERROR_CODE_IN_USE, err.Error())
+	case errors.Is(err, hypervisor.ErrBusy):
+		return failure(agentv1.CommandResult_ERROR_CODE_BUSY, err.Error())
+	case errors.Is(err, hypervisor.ErrNoSpace):
+		return failure(agentv1.CommandResult_ERROR_CODE_NO_SPACE, err.Error())
+	case errors.Is(err, hypervisor.ErrPermissionDenied):
+		return failure(agentv1.CommandResult_ERROR_CODE_PERMISSION_DENIED, err.Error())
 	case errors.Is(err, hypervisor.ErrNoConsole):
 		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, err.Error())
 	case errors.Is(err, hypervisor.ErrInvalidState):
@@ -312,6 +330,8 @@ func fromError(err error) *agentv1.CommandResult {
 		return failure(agentv1.CommandResult_ERROR_CODE_UNSUPPORTED, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		return failure(agentv1.CommandResult_ERROR_CODE_TIMEOUT, "hypervisor did not answer in time")
+	case errors.Is(err, context.Canceled):
+		return failure(agentv1.CommandResult_ERROR_CODE_CANCELLED, "the command was stopped before it finished")
 	default:
 		return failure(agentv1.CommandResult_ERROR_CODE_HYPERVISOR_ERROR, err.Error())
 	}
@@ -335,7 +355,7 @@ func (h *Handler) defineVM(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*
 	if err != nil || cmd.GetXml() == "" {
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "define_vm needs the domain xml"), ""
 	}
-	return created(h.hv.DefineVM(ctx, cmd.GetXml(), cmd.GetStart()))
+	return h.created(h.hv.DefineVM(ctx, cmd.GetXml(), cmd.GetStart()))
 }
 
 // createVM builds a VM from the options and defines it.
@@ -344,16 +364,16 @@ func (h *Handler) createVM(ctx context.Context, ev *cloudeventsv1.CloudEvent) (*
 	if err != nil || cmd.GetSpec() == nil {
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "create_vm needs a spec"), ""
 	}
-	return created(h.hv.CreateVM(ctx, cmd.GetSpec(), cmd.GetStart()))
+	return h.created(h.hv.CreateVM(ctx, cmd.GetSpec(), cmd.GetStart()))
 }
 
 // created builds the result of defining a VM. The new VM's identity is in the
 // result data even when starting it failed, so the server can show the VM that
 // now exists.
-func created(ref hypervisor.VMRef, err error) (*agentv1.CommandResult, string) {
+func (h *Handler) created(ref hypervisor.VMRef, err error) (*agentv1.CommandResult, string) {
 	res := success()
 	if err != nil {
-		res = fromError(err)
+		res = h.fromError(err)
 	}
 	if ref.UUID != "" {
 		res.Data = map[string]string{"vm_uuid": ref.UUID, "name": ref.Name}
@@ -370,7 +390,7 @@ func (h *Handler) createNetwork(ctx context.Context, ev *cloudeventsv1.CloudEven
 	}
 	if err := h.hv.CreateNetwork(ctx, cmd); err != nil {
 		// A network that was defined but did not start exists: report it anyway.
-		return fromError(err), !errors.Is(err, domainxml.ErrInvalidSpec)
+		return h.fromError(err), !errors.Is(err, domainxml.ErrInvalidSpec)
 	}
 	return success(), true
 }
@@ -382,7 +402,7 @@ func (h *Handler) networkAction(ctx context.Context, ev *cloudeventsv1.CloudEven
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "network_action needs a name and an action"), false
 	}
 	if err := h.hv.NetworkAction(ctx, cmd.GetName(), cmd.GetAction()); err != nil {
-		return fromError(err), false
+		return h.fromError(err), false
 	}
 	return success(), true
 }
@@ -395,7 +415,7 @@ func (h *Handler) createPool(ctx context.Context, ev *cloudeventsv1.CloudEvent) 
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "create_pool needs a name"), false
 	}
 	if err := h.hv.CreatePool(ctx, cmd); err != nil {
-		return fromError(err), !errors.Is(err, domainxml.ErrInvalidSpec)
+		return h.fromError(err), !errors.Is(err, domainxml.ErrInvalidSpec)
 	}
 	return success(), true
 }
@@ -407,7 +427,7 @@ func (h *Handler) poolAction(ctx context.Context, ev *cloudeventsv1.CloudEvent) 
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "pool_action needs a name and an action"), false
 	}
 	if err := h.hv.PoolAction(ctx, cmd.GetName(), cmd.GetAction(), cmd.GetDeleteVolumes()); err != nil {
-		return fromError(err), false
+		return h.fromError(err), false
 	}
 	return success(), true
 }
@@ -419,7 +439,7 @@ func (h *Handler) changeInterface(ctx context.Context, ev *cloudeventsv1.CloudEv
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_interface needs a vm_uuid and an operation"), ""
 	}
 	if err := h.hv.ChangeInterface(ctx, cmd); err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()
 }
@@ -432,7 +452,7 @@ func (h *Handler) changeDisk(ctx context.Context, ev *cloudeventsv1.CloudEvent) 
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_disk needs a vm_uuid and an operation"), "", false
 	}
 	if err := h.hv.ChangeDisk(ctx, cmd); err != nil {
-		return fromError(err), "", false
+		return h.fromError(err), "", false
 	}
 	storage := cmd.GetDeleteImage() || cmd.GetSizeBytes() > 0
 	return success(), cmd.GetVmUuid(), storage
@@ -445,7 +465,7 @@ func (h *Handler) changeFilesystem(ctx context.Context, ev *cloudeventsv1.CloudE
 		return failure(agentv1.CommandResult_ERROR_CODE_INVALID_PARAMS, "change_filesystem needs a vm_uuid and an operation"), ""
 	}
 	if err := h.hv.ChangeFilesystem(ctx, cmd); err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	return success(), cmd.GetVmUuid()
 }
@@ -459,7 +479,7 @@ func (h *Handler) changeVolume(ctx context.Context, ev *cloudeventsv1.CloudEvent
 	}
 	path, err := h.hv.ChangeVolume(ctx, cmd)
 	if err != nil {
-		return fromError(err), ""
+		return h.fromError(err), ""
 	}
 	res := success()
 	if path != "" {

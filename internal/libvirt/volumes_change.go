@@ -7,12 +7,13 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/progress"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 // ChangeVolume creates, grows or copies a volume. For CREATE and CLONE it returns the path of
 // the new volume.
-func (h *Hypervisor) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error) {
+func (h *Hypervisor) ChangeVolume(ctx context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error) {
 	if cmd.GetPool() == "" || !domainxml.ValidVolumeName(cmd.GetName()) {
 		return "", fmt.Errorf("%w: a volume change needs a pool and a valid volume name", domainxml.ErrInvalidSpec)
 	}
@@ -28,7 +29,7 @@ func (h *Hypervisor) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCo
 	switch cmd.GetOp() {
 	case agentv1.ChangeVolumeCommand_OP_CREATE:
 		if exists {
-			return "", fmt.Errorf("%w: the volume %s already exists in %s", hypervisor.ErrInvalidState, cmd.GetName(), cmd.GetPool())
+			return "", fmt.Errorf("%w: the volume %s is in %s", hypervisor.ErrAlreadyExists, cmd.GetName(), cmd.GetPool())
 		}
 		return createVolume(c, cmd, vols)
 	case agentv1.ChangeVolumeCommand_OP_RESIZE:
@@ -40,7 +41,7 @@ func (h *Hypervisor) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCo
 		if !exists {
 			return "", hypervisor.ErrNotFound
 		}
-		return cloneVolume(c, cmd, cur, vols)
+		return cloneVolume(ctx, c, cmd, cur, vols)
 	}
 	return "", hypervisor.ErrUnsupported
 }
@@ -105,7 +106,7 @@ func resizeVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo) erro
 	return c.ResizeVolume(cmd.GetPool(), cmd.GetName(), cmd.GetCapacityBytes())
 }
 
-func cloneVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo, vols map[string]VolumeInfo) (string, error) {
+func cloneVolume(ctx context.Context, c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo, vols map[string]VolumeInfo) (string, error) {
 	newPool := cmp.Or(cmd.GetNewPool(), cmd.GetPool())
 	if !domainxml.ValidVolumeName(cmd.GetNewName()) {
 		return "", fmt.Errorf("%w: %q is not a valid name for the copy", domainxml.ErrInvalidSpec, cmd.GetNewName())
@@ -122,13 +123,17 @@ func cloneVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo, vols 
 		}
 	}
 	if _, taken := dest[cmd.GetNewName()]; taken {
-		return "", fmt.Errorf("%w: the volume %s already exists in %s", hypervisor.ErrInvalidState, cmd.GetNewName(), newPool)
+		return "", fmt.Errorf("%w: the volume %s is in %s", hypervisor.ErrAlreadyExists, cmd.GetNewName(), newPool)
 	}
 	if d := runningUser(c, cur.Path, true); d != nil {
 		name, _ := d.Name()
 		_ = d.Free()
-		return "", fmt.Errorf("%w: %s is running and writes the volume; stop it first", hypervisor.ErrInvalidState, name)
+		return "", fmt.Errorf("%w: %s is running and writes the volume; stop it first", hypervisor.ErrInUse, name)
 	}
+	total := cmp.Or(cur.Allocation, cur.Capacity)
+	progress.Bytes(ctx, "copying", "Copying "+cmd.GetName(), 0, total)
+	stop := watchCopy(ctx, c, newPool, cmd.GetNewName(), total)
+	defer stop()
 	return c.CloneVolume(cmd.GetPool(), cmd.GetName(), newPool, cmd.GetNewName(), format)
 }
 

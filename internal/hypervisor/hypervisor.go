@@ -19,6 +19,17 @@ var (
 	// ErrInvalidState means the VM's current state does not allow the operation,
 	// for example rebooting a VM that is shut off.
 	ErrInvalidState = errors.New("operation not allowed in the vm's current state")
+	// ErrAlreadyExists means something with that name exists already.
+	ErrAlreadyExists = errors.New("already exists")
+	// ErrInUse means something else uses the target: a volume that is a VM's disk, a pool a VM
+	// has a disk in.
+	ErrInUse = errors.New("in use")
+	// ErrBusy means another operation holds the target right now.
+	ErrBusy = errors.New("busy")
+	// ErrNoSpace means the host ran out of room.
+	ErrNoSpace = errors.New("no space left")
+	// ErrPermissionDenied means the host refused the agent's user.
+	ErrPermissionDenied = errors.New("permission denied")
 	// ErrNoConsole means the VM has no console the agent may relay: none
 	// configured, or it is reachable from the network, or this connection does not
 	// support consoles.
@@ -218,3 +229,25 @@ type ChangeNotifier interface {
 	// connection has no events.
 	Changes(ctx context.Context) (<-chan struct{}, error)
 }
+
+// Classifier is implemented by a hypervisor whose own errors (libvirt's) say more than the
+// sentinels above. ClassifyError returns err marked with the sentinel that fits, keeping the
+// original text; an error it does not know comes back unchanged.
+type Classifier interface {
+	ClassifyError(err error) error
+}
+
+// Mark returns err so that errors.Is(result, kind) is true while Error() stays err's text.
+// A nil err or an err that already is kind is returned as it is.
+func Mark(kind, err error) error {
+	if err == nil || errors.Is(err, kind) {
+		return err
+	}
+	return &marked{kind: kind, err: err}
+}
+
+type marked struct{ kind, err error }
+
+func (m *marked) Error() string        { return m.err.Error() }
+func (m *marked) Unwrap() error        { return m.err }
+func (m *marked) Is(target error) bool { return target == m.kind }

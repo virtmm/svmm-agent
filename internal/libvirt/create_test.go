@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
+	"github.com/virtmm/svmm-agent/internal/hypervisor"
 	"github.com/virtmm/svmm-agent/internal/libvirt"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 	lv "libvirt.org/go/libvirt"
@@ -121,7 +122,7 @@ func TestCreateVMFailures(t *testing.T) {
 
 	taken := newSpec()
 	taken.Name = "linux-vm"
-	if _, err := hv.CreateVM(ctx, taken, false); !errors.Is(err, domainxml.ErrInvalidSpec) || len(c.volumes) != 0 {
+	if _, err := hv.CreateVM(ctx, taken, false); !errors.Is(err, hypervisor.ErrAlreadyExists) || len(c.volumes) != 0 {
 		t.Fatalf("name taken: %v volumes=%v", err, c.volumes)
 	}
 

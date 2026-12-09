@@ -7,6 +7,7 @@ import (
 	"sort"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/progress"
 )
 
 // DeleteVM destroys the VM when it runs and removes its definition. With removeStorage it also
@@ -14,7 +15,7 @@ import (
 // shareable, is not a plain file, is used by another VM of this host, or is not a volume of a
 // storage pool libvirt knows (the agent only deletes through libvirt). Each disk left is
 // reported with its reason.
-func (h *Hypervisor) DeleteVM(_ context.Context, uuid string, removeStorage bool, paths []string) (hypervisor.Deleted, error) {
+func (h *Hypervisor) DeleteVM(ctx context.Context, uuid string, removeStorage bool, paths []string) (hypervisor.Deleted, error) {
 	var out hypervisor.Deleted
 	c, err := h.connection()
 	if err != nil {
@@ -40,16 +41,20 @@ func (h *Hypervisor) DeleteVM(_ context.Context, uuid string, removeStorage bool
 		out.Kept = kept
 	}
 
+	seq := progress.NewSequence(ctx, btoi(active(d))+1+len(owned))
 	if active(d) {
+		seq.Next("stop", "Stopping the VM")
 		if err := d.Destroy(); err != nil {
 			return out, fmt.Errorf("stopping the VM: %w", err)
 		}
 	}
+	seq.Next("undefine", "Removing the VM")
 	if err := d.Undefine(); err != nil {
 		return out, fmt.Errorf("removing the VM definition: %w", err)
 	}
 
 	for _, path := range owned {
+		seq.Next("storage", "Removing "+path)
 		if err := c.DeleteVolumeByPath(path); err != nil {
 			out.Kept = append(out.Kept, path+" ("+err.Error()+")")
 			continue

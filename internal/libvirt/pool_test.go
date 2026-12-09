@@ -154,7 +154,7 @@ func TestDeletePoolStopsDeletesVolumesAndRefusesAUsedPool(t *testing.T) {
 	conn.dom = fakeDomain{uuid: "vm-1", name: "web", configXML: domainWith(diskXML("disk", "/srv/images/web.qcow2", ""))}
 
 	err := hv.PoolAction(ctx, "images", agentv1.PoolActionCommand_ACTION_DELETE, true)
-	if !errors.Is(err, hypervisor.ErrInvalidState) || !strings.Contains(err.Error(), "web") || conn.pools["images"] == nil {
+	if !errors.Is(err, hypervisor.ErrInUse) || !strings.Contains(err.Error(), "web") || conn.pools["images"] == nil {
 		t.Fatalf("used pool deleted: %v", err)
 	}
 

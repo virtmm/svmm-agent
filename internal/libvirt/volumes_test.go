@@ -34,7 +34,7 @@ func TestDeleteVolumeRefusesADiskInUse(t *testing.T) {
 	}}
 
 	err := hv.DeleteVolume(context.Background(), "images", "used.qcow2")
-	if !errors.Is(err, hypervisor.ErrInvalidState) || !strings.Contains(err.Error(), "web1") {
+	if !errors.Is(err, hypervisor.ErrInUse) || !strings.Contains(err.Error(), "web1") {
 		t.Fatalf("err = %v", err)
 	}
 	if len(c.deleted) != 0 {

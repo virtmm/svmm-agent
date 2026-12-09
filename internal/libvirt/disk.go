@@ -163,7 +163,7 @@ func addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock)
 		}
 		if cmd.GetSizeBytes() > 0 {
 			if found >= 0 {
-				return fmt.Errorf("%w: the volume %s already exists in %s", hypervisor.ErrInvalidState, vol, pool)
+				return fmt.Errorf("%w: the volume %s is in %s", hypervisor.ErrAlreadyExists, vol, pool)
 			}
 			spec.Format = cmp.Or(spec.Format, "qcow2")
 			if !domainxml.ValidFormat(spec.Format) {

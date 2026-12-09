@@ -46,6 +46,7 @@ func run() error {
 		vms      = flag.Int("vms", 3, "number of VMs to report")
 		vncAddr  = flag.String("vnc-addr", "", "host:port of a local VNC server (for example a qemu -vnc :1 or a Xvnc) that every running fake VM relays its console to")
 		interval = flag.Duration("heartbeat-interval", 30*time.Second, "heartbeat interval")
+		copyTime = flag.Duration("copy-time", 0, "how long a pretend volume copy takes, to see the progress of a clone (for example 20s)")
 	)
 	flag.Parse()
 
@@ -72,7 +73,8 @@ func run() error {
 		AddressesInterval: agent.DefaultAddressesInterval,
 		WatchInterval:     agent.DefaultWatchInterval,
 		Hypervisor: fake.New(fake.Config{
-			AgentID: *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
+			CopyTime: *copyTime,
+			AgentID:  *agentID, HostUUID: *hostUUID, Hostname: *hostname, VNCAddr: *vncAddr,
 			Session: *session, User: *user, VMs: *vms,
 		}),
 	})

@@ -120,7 +120,7 @@ func TestAddDiskRefusals(t *testing.T) {
 	if err := add(&agentv1.ChangeDiskCommand{Pool: "default", Volume: "nope"}); !errors.Is(err, hypervisor.ErrNotFound) {
 		t.Errorf("unknown volume: %v", err)
 	}
-	if err := add(&agentv1.ChangeDiskCommand{Pool: "default", Volume: "data.qcow2", SizeBytes: 5}); !errors.Is(err, hypervisor.ErrInvalidState) {
+	if err := add(&agentv1.ChangeDiskCommand{Pool: "default", Volume: "data.qcow2", SizeBytes: 5}); !errors.Is(err, hypervisor.ErrAlreadyExists) {
 		t.Errorf("existing: %v", err)
 	}
 	if len(c.attached) != 0 {
@@ -352,7 +352,7 @@ func TestChangeVolumeOfARunningVM(t *testing.T) {
 
 	// Cloning is refused while a VM writes it; a read-only attachment does not count.
 	clone := &agentv1.ChangeVolumeCommand{Op: agentv1.ChangeVolumeCommand_OP_CLONE, Pool: "default", Name: "a.qcow2", NewName: "c"}
-	if _, err := hv.ChangeVolume(ctx, clone); !errors.Is(err, hypervisor.ErrInvalidState) || len(c.cloned) != 0 {
+	if _, err := hv.ChangeVolume(ctx, clone); !errors.Is(err, hypervisor.ErrInUse) || len(c.cloned) != 0 {
 		t.Fatalf("clone: %v %v", err, c.cloned)
 	}
 	c.dom.xml = strings.Replace(disksXML, `<source file="/pool/a.qcow2"/><target dev="vda" bus="virtio"/>`, `<source file="/pool/a.qcow2"/><target dev="vda" bus="virtio"/><readonly/>`, 1)

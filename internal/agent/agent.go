@@ -17,6 +17,7 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/commands"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/progress"
 	"github.com/virtmm/svmm-proto/events"
 	cloudeventsv1 "github.com/virtmm/svmm-proto/gen/go/io/cloudevents/v1"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
@@ -128,6 +129,14 @@ func (s *sender) send(ev *cloudeventsv1.CloudEvent) error {
 	return s.s.Send(ev)
 }
 
+// closeSend ends the sending side. It takes the same lock as send: gRPC does not allow the two
+// at once, and the receive loop, the change watcher and the console relays all send.
+func (s *sender) closeSend() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.s.CloseSend()
+}
+
 // session runs one stream until it fails or ctx is cancelled.
 func (a *Agent) session(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -169,7 +178,7 @@ func (a *Agent) session(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			_ = st.CloseSend()
+			_ = out.closeSend()
 			return ctx.Err()
 		case err := <-recvErr:
 			return err
@@ -371,7 +380,10 @@ func (a *Agent) receive(ctx context.Context, st stream, out *sender) error {
 // runCommand executes one command, sends its result and then whatever it made
 // worth reporting. A send error means the stream is gone.
 func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, out *sender) error {
-	outcome := a.handler.Handle(ctx, cmd)
+	// Long operations tell how far they are; a few reports a second at most, and a report that
+	// cannot be sent is dropped (the result still comes).
+	report := progress.Throttle(func(u progress.Update) { a.sendProgress(out, cmd.GetId(), u) }, progressInterval, time.Now)
+	outcome := a.handler.Handle(progress.WithReporter(ctx, report), cmd)
 	a.opts.Logger.Info("command handled",
 		zap.String("type", cmd.GetType()), zap.String("id", outcome.CommandID),
 		zap.String("status", outcome.Result.GetStatus().String()), zap.String("message", outcome.Result.GetMessage()))
@@ -546,4 +558,27 @@ func (a *Agent) watchVMs(ctx context.Context, out *sender) {
 		}
 	}
 	a.everyWake(ctx, interval, wake, "vm changes", out, a.vmWatcher())
+}
+
+// progressInterval is the least time between two progress reports of one step.
+const progressInterval = 500 * time.Millisecond
+
+// sendProgress tells the server how far the command commandID has got.
+func (a *Agent) sendProgress(out *sender, commandID string, u progress.Update) {
+	msg := &agentv1.CommandProgress{
+		Step: u.Step, Message: u.Message,
+		BytesDone: u.BytesDone, BytesTotal: u.BytesTotal,
+		StepIndex: uint32(max(u.Index, 0)), StepCount: uint32(max(u.Count, 0)),
+	}
+	if u.Percent >= 0 {
+		pct := uint32(min(u.Percent, 100))
+		msg.Percent = &pct
+	}
+	ev, err := events.NewCommandProgress(a.Source(), commandID, msg, time.Now())
+	if err == nil {
+		err = out.send(ev)
+	}
+	if err != nil {
+		a.opts.Logger.Debug("progress not sent", zap.String("command", commandID), zap.Error(err))
+	}
 }

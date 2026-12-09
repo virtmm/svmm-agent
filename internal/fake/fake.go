@@ -19,6 +19,7 @@ import (
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	"github.com/virtmm/svmm-agent/internal/progress"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 	"libvirt.org/go/libvirtxml"
 )
@@ -32,6 +33,9 @@ type Config struct {
 	User     string // session user
 	VMs      int    // number of VMs
 	VNCAddr  string // host:port the fake VMs' consoles relay to; empty = no console
+	// CopyTime is how long a pretend volume copy takes; zero is instant. It makes the progress
+	// of a clone visible when trying the server and the UI.
+	CopyTime time.Duration
 }
 
 // Hypervisor is an in-memory hypervisor. It is safe for concurrent use.
@@ -322,7 +326,7 @@ func (h *Hypervisor) DefineVM(_ context.Context, domXML string, start bool) (hyp
 	defer h.mu.Unlock()
 	for _, vm := range h.vms {
 		if vm.GetName() == d.Name {
-			return hypervisor.VMRef{}, fmt.Errorf("a VM named %q already exists", d.Name)
+			return hypervisor.VMRef{}, fmt.Errorf("%w: a VM named %q", hypervisor.ErrAlreadyExists, d.Name)
 		}
 	}
 	uuid := d.UUID
@@ -331,7 +335,7 @@ func (h *Hypervisor) DefineVM(_ context.Context, domXML string, start bool) (hyp
 		uuid = fmt.Sprintf("%s-%s-new-%d", h.cfg.HostUUID, h.cfg.AgentID, h.seq)
 	}
 	if _, dup := h.vms[uuid]; dup {
-		return hypervisor.VMRef{}, fmt.Errorf("a VM with uuid %s already exists", uuid)
+		return hypervisor.VMRef{}, fmt.Errorf("%w: a VM with uuid %s", hypervisor.ErrAlreadyExists, uuid)
 	}
 	vm := &agentv1.Vm{Uuid: uuid, Name: d.Name, State: agentv1.Vm_STATE_SHUTOFF, Xml: domXML, ObservedAt: timestamppb.Now()}
 	if d.VCPU != nil {
@@ -782,7 +786,7 @@ func (h *Hypervisor) createVolume(pool, name, format string, capacity uint64) (s
 	}
 	for _, v := range h.volumes[pool] {
 		if v.GetName() == name {
-			return "", fmt.Errorf("%w: the volume %s already exists in %s", hypervisor.ErrInvalidState, name, pool)
+			return "", fmt.Errorf("%w: the volume %s is in %s", hypervisor.ErrAlreadyExists, name, pool)
 		}
 	}
 	path := dir + "/" + name
@@ -791,7 +795,7 @@ func (h *Hypervisor) createVolume(pool, name, format string, capacity uint64) (s
 }
 
 // ChangeVolume creates, grows or copies a volume of a fake pool.
-func (h *Hypervisor) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error) {
+func (h *Hypervisor) ChangeVolume(ctx context.Context, cmd *agentv1.ChangeVolumeCommand) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := h.poolPath(cmd.GetPool()); !ok {
@@ -832,8 +836,32 @@ func (h *Hypervisor) ChangeVolume(_ context.Context, cmd *agentv1.ChangeVolumeCo
 		if _, ok := h.poolPath(newPool); !ok {
 			return "", hypervisor.ErrNotFound
 		}
+		// The copy takes a while and must not hold the lock the heartbeats need.
+		total := src.GetCapacityBytes()
+		h.mu.Unlock()
+		err := h.pretendCopy(ctx, cmd.GetName(), total)
+		h.mu.Lock()
+		if err != nil {
+			return "", err
+		}
 		path, err := h.createVolume(newPool, cmd.GetNewName(), cmp.Or(cmd.GetFormat(), src.GetFormat()), src.GetCapacityBytes())
 		return path, err
 	}
 	return "", hypervisor.ErrUnsupported
+}
+
+// pretendCopy takes cfg.CopyTime to "copy" total bytes, reporting its progress in tenths.
+func (h *Hypervisor) pretendCopy(ctx context.Context, name string, total uint64) error {
+	const parts = 10
+	for i := 1; i <= parts; i++ {
+		if h.cfg.CopyTime > 0 {
+			select {
+			case <-time.After(h.cfg.CopyTime / parts):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		progress.Bytes(ctx, "copying", "Copying "+name, total/parts*uint64(i), total)
+	}
+	return nil
 }
