@@ -258,3 +258,34 @@ type SnapshotLister interface {
 	// VMSnapshots lists every snapshot of the VM. ErrNotFound for an unknown VM.
 	VMSnapshots(ctx context.Context, uuid string) (*agentv1.VmSnapshots, error)
 }
+
+// DefinitionManager is implemented by a hypervisor that can change what a VM's saved definition
+// says about the host (autostart) or remove the definition without touching the disks. The
+// command handler finds it by type assertion, so other hypervisors need not implement it.
+type DefinitionManager interface {
+	// SetAutostart sets whether the VM starts with the host. ErrNotFound for an unknown VM,
+	// ErrInvalidState for a transient one (it has no saved definition to carry the setting).
+	SetAutostart(ctx context.Context, uuid string, autostart bool) error
+	// UndefineVM removes the VM's definition and, per the command, its NVRAM, snapshot
+	// metadata and managed save image; the disks stay. With require_shutoff a VM that is not
+	// shut off gives ErrInvalidState, and so does a VM whose snapshots stand in the way.
+	UndefineVM(ctx context.Context, cmd *agentv1.UndefineVmCommand) error
+}
+
+// SnapshotManager is implemented by a hypervisor that can create, revert and delete the
+// snapshots of a VM (found by type assertion).
+type SnapshotManager interface {
+	// CreateSnapshot takes a snapshot and returns its name (the one asked for, or the one the
+	// agent chose). ErrAlreadyExists for a taken name; ErrInvalidState when the VM's state or
+	// disks do not allow what was asked (memory of a VM that is not running, a quiesce the guest
+	// agent cannot do, an internal snapshot of a disk that is not qcow2).
+	CreateSnapshot(ctx context.Context, cmd *agentv1.CreateSnapshotCommand) (string, error)
+	// RevertSnapshot returns the VM to a snapshot. ErrNotFound for an unknown VM or snapshot,
+	// ErrUnsupported for an external snapshot.
+	RevertSnapshot(ctx context.Context, cmd *agentv1.RevertSnapshotCommand) error
+	// DeleteSnapshot removes a snapshot (and, per the command, its children or only its
+	// metadata). ErrNotFound for an unknown VM or snapshot, ErrInvalidState for a snapshot with
+	// children when the command does not say what to do with them, ErrUnsupported for an
+	// external snapshot (its overlay would need a merge) unless only the metadata goes.
+	DeleteSnapshot(ctx context.Context, cmd *agentv1.DeleteSnapshotCommand) error
+}

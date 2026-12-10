@@ -25,7 +25,7 @@ func (r reporter) Resources(context.Context) (*agentv1.HostResources, error) { r
 func sample() reporter {
 	return reporter{
 		reg: &agentv1.Registration{
-			Host:         &agentv1.HostHardware{Uuid: "u", Hostname: "kvm1", CpuModel: "AMD EPYC", CpuCount: 8},
+			Host:         &agentv1.HostHardware{Uuid: "u", Hostname: "kvm1", CpuModel: "AMD EPYC", CpuVendor: "AMD", CpuCount: 8},
 			Capabilities: &agentv1.HostCapabilities{HypervisorType: "QEMU", ImageFormats: []string{"qcow2"}},
 		},
 		res: &agentv1.HostResources{
@@ -48,7 +48,7 @@ func TestCaptureSaveLoadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Registration.GetHost().GetCpuModel() != "AMD EPYC" ||
+	if got.Registration.GetHost().GetCpuModel() != "AMD EPYC" || got.Registration.GetHost().GetCpuVendor() != "AMD" ||
 		got.Registration.GetCapabilities().GetImageFormats()[0] != "qcow2" ||
 		got.Resources.GetNetworks()[0].GetName() != "default" ||
 		got.Resources.GetTopology().GetSockets() != 2 {

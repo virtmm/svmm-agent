@@ -14,7 +14,7 @@ func profiled() *profile.Profile {
 	return &profile.Profile{
 		Registration: &agentv1.Registration{
 			Host: &agentv1.HostHardware{
-				Uuid: "real", Hostname: "real-kvm", CpuModel: "Intel Xeon", CpuCount: 32,
+				Uuid: "real", Hostname: "real-kvm", CpuModel: "Intel Xeon", CpuVendor: "Intel", CpuCount: 32,
 				Nics: []*agentv1.NetworkInterface{{Name: "eno1", Mac: "3c:fd:fe:00:00:01", LinkUp: true}},
 			},
 			Capabilities: &agentv1.HostCapabilities{
@@ -42,7 +42,7 @@ func TestProfileKeepsTheMachineAndChangesTheIdentity(t *testing.T) {
 	if ra.GetHost().GetUuid() != "uuid-a" || ra.GetHost().GetHostname() != "a" {
 		t.Fatalf("identity %v", ra.GetHost())
 	}
-	if ra.GetHost().GetCpuModel() != "Intel Xeon" || ra.GetCapabilities().GetImageFormats()[0] != "qcow2" {
+	if ra.GetHost().GetCpuModel() != "Intel Xeon" || ra.GetHost().GetCpuVendor() != "Intel" || ra.GetCapabilities().GetImageFormats()[0] != "qcow2" {
 		t.Fatalf("machine not kept: %v", ra)
 	}
 	ma, mb := ra.GetHost().GetNics()[0].GetMac(), rb.GetHost().GetNics()[0].GetMac()
@@ -103,5 +103,17 @@ func TestVMsOfDifferentHostsDoNotShareAddressesAndUseTheProfileNetwork(t *testin
 	adB, _ := b.Addresses(context.Background())
 	if len(adA.GetVms()) == 0 || adA.GetVms()[0].GetInterfaces()[0].GetAddresses()[0].GetIp() == adB.GetVms()[0].GetInterfaces()[0].GetAddresses()[0].GetIp() {
 		t.Fatalf("addresses collide: %v %v", adA, adB)
+	}
+}
+
+func TestAProfileCapturedFromTheDefaultFakeKeepsItsCPUVendor(t *testing.T) {
+	reg, _ := fake.New(fake.Config{AgentID: "a", HostUUID: "u", Hostname: "h"}).Registration(context.Background())
+	if reg.GetHost().GetCpuVendor() != "Fake" {
+		t.Fatalf("default vendor = %q", reg.GetHost().GetCpuVendor())
+	}
+	p := &profile.Profile{Registration: reg, Resources: &agentv1.HostResources{}}
+	got, _ := fake.New(fake.Config{AgentID: "b", HostUUID: "v", Hostname: "g", Profile: p}).Registration(context.Background())
+	if got.GetHost().GetCpuVendor() != "Fake" {
+		t.Fatalf("vendor through the profile = %q", got.GetHost().GetCpuVendor())
 	}
 }

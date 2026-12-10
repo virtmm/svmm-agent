@@ -655,3 +655,36 @@ func (d *realDomain) Snapshots() ([]SnapshotInfo, error) {
 func (c *realConn) CellsFreeMemory(start, max int) ([]uint64, error) {
 	return c.GetCellsFreeMemory(start, max)
 }
+
+// CreateSnapshot, SnapshotXML, RevertSnapshot and DeleteSnapshot make realDomain a
+// snapshotDomain.
+func (d *realDomain) CreateSnapshot(xml string, flags lv.DomainSnapshotCreateFlags) error {
+	s, err := d.CreateSnapshotXML(xml, flags)
+	if err != nil {
+		return err
+	}
+	return s.Free()
+}
+
+func (d *realDomain) SnapshotXML(name string) (string, error) {
+	return withSnapshot(d, name, func(s *lv.DomainSnapshot) (string, error) { return s.GetXMLDesc(0) })
+}
+
+func (d *realDomain) RevertSnapshot(name string, flags lv.DomainSnapshotRevertFlags) error {
+	_, err := withSnapshot(d, name, func(s *lv.DomainSnapshot) (string, error) { return "", s.RevertToSnapshot(flags) })
+	return err
+}
+
+func (d *realDomain) DeleteSnapshot(name string, flags lv.DomainSnapshotDeleteFlags) error {
+	_, err := withSnapshot(d, name, func(s *lv.DomainSnapshot) (string, error) { return "", s.Delete(flags) })
+	return err
+}
+
+func withSnapshot(d *realDomain, name string, fn func(*lv.DomainSnapshot) (string, error)) (string, error) {
+	s, err := d.SnapshotLookupByName(name, 0)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = s.Free() }()
+	return fn(s)
+}

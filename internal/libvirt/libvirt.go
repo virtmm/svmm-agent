@@ -233,6 +233,7 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 			MemoryBytes:   info.Memory << 10, // libvirt reports KiB
 			Nics:          nics(),
 			CpuGeneration: cpuGeneration(caps),
+			CpuVendor:     cpuVendor(caps),
 		},
 		Capabilities: h.capabilities(c, caps),
 	}

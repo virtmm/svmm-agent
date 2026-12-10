@@ -654,3 +654,112 @@ func TestACommandThatFailsKeepsItsErrorCode(t *testing.T) {
 		}
 	}
 }
+
+// resultSkippingProgress reads events until the result of command id (progress comes first) and returns
+// it.
+func resultSkippingProgress(t *testing.T, ch <-chan *cloudeventsv1.CloudEvent, id string) (*agentv1.CommandResult, []string) {
+	t.Helper()
+	var steps []string
+	for {
+		ev := nextEvent(t, ch)
+		if ev.GetType() == events.TypeCommandProgress {
+			p, err := events.ParseCommandProgress(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			steps = append(steps, p.GetStep())
+			continue
+		}
+		res, err := events.ParseCommandResult(ev)
+		if err != nil || events.CorrelationID(ev) != id {
+			t.Fatalf("expected the result of %s: %s %v", id, ev.GetType(), err)
+		}
+		return res, steps
+	}
+}
+
+func TestSnapshotCommandsReportTheVMAndItsSnapshotsAgain(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1})
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 1) // VM 0 has two snapshots, listed after the sync marker
+	nextEvent(t, srv.got)       // heartbeat
+	vm := "h1-a1-vm-0"
+
+	// The VM, then its list, after the result.
+	reemit := func(wantCount, wantSnaps int) *agentv1.Vm {
+		t.Helper()
+		got, err := events.ParseVM(nextEvent(t, srv.got))
+		if err != nil || got.GetUuid() != vm || got.GetChange() != agentv1.Vm_CHANGE_MODIFIED || int(got.GetSnapshotCount()) != wantCount {
+			t.Fatalf("expected the VM with %d snapshots: %v %v", wantCount, got, err)
+		}
+		list, err := events.ParseVMSnapshots(nextEvent(t, srv.got))
+		if err != nil || list.GetVmUuid() != vm || len(list.GetSnapshots()) != wantSnaps {
+			t.Fatalf("expected %d snapshots: %v %v", wantSnaps, list, err)
+		}
+		return got
+	}
+
+	create, _ := events.NewCreateSnapshot(&agentv1.CreateSnapshotCommand{VmUuid: vm, Name: "live", Memory: true}, time.Now())
+	srv.cmds <- create
+	res, steps := resultSkippingProgress(t, srv.got, create.GetId())
+	if res.GetStatus() != agentv1.CommandResult_STATUS_OK || res.GetData()["name"] != "live" {
+		t.Fatalf("result = %v", res)
+	}
+	if len(steps) < 2 || steps[0] != "snapshot" || steps[len(steps)-1] != "done" {
+		t.Fatalf("progress = %v", steps)
+	}
+	reemit(3, 3)
+
+	del, _ := events.NewDeleteSnapshot(&agentv1.DeleteSnapshotCommand{VmUuid: vm, Name: "live"}, time.Now())
+	srv.cmds <- del
+	if res := nextResult(t, srv.got, del.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("delete = %v", res)
+	}
+	reemit(2, 2)
+
+	revert, _ := events.NewRevertSnapshot(&agentv1.RevertSnapshotCommand{VmUuid: vm, Name: "snap-1"}, time.Now())
+	srv.cmds <- revert
+	if res := nextResult(t, srv.got, revert.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("revert = %v", res)
+	}
+	reemit(2, 2)
+
+	// A refused one reports nothing: the next event is the answer to the following command.
+	dup, _ := events.NewCreateSnapshot(&agentv1.CreateSnapshotCommand{VmUuid: vm, Name: "snap-1"}, time.Now()) // the revert left the VM shut off
+	srv.cmds <- dup
+	if res := nextResult(t, srv.got, dup.GetId()); res.GetErrorCode() != agentv1.CommandResult_ERROR_CODE_ALREADY_EXISTS {
+		t.Fatalf("duplicate = %v", res)
+	}
+	ping, _ := events.NewPing("x", time.Now())
+	srv.cmds <- ping
+	nextResult(t, srv.got, ping.GetId())
+}
+
+func TestSetAutostartReportsTheVMAndUndefineTellsItIsGone(t *testing.T) {
+	srv := newCmdServer()
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 3})
+	runAgent(t, srv, agent.Options{Hypervisor: hv})
+	expectReport(t, srv.got, 3)
+	nextEvent(t, srv.got) // heartbeat
+
+	auto, _ := events.NewSetAutostart(&agentv1.SetAutostartCommand{VmUuid: "h1-a1-vm-1", Autostart: true}, time.Now())
+	srv.cmds <- auto
+	if res := nextResult(t, srv.got, auto.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("result = %v", res)
+	}
+	vm, err := events.ParseVM(nextEvent(t, srv.got))
+	if err != nil || vm.GetUuid() != "h1-a1-vm-1" || !vm.GetAutostart() {
+		t.Fatalf("expected the VM with autostart: %v %v", vm, err)
+	}
+
+	undef, _ := events.NewUndefineVM(&agentv1.UndefineVmCommand{VmUuid: "h1-a1-vm-2", RequireShutoff: true}, time.Now())
+	srv.cmds <- undef
+	if res := nextResult(t, srv.got, undef.GetId()); res.GetStatus() != agentv1.CommandResult_STATUS_OK {
+		t.Fatalf("result = %v", res)
+	}
+	gone, err := events.ParseVM(nextEvent(t, srv.got))
+	if err != nil || gone.GetUuid() != "h1-a1-vm-2" || gone.GetChange() != agentv1.Vm_CHANGE_REMOVED {
+		t.Fatalf("expected the VM reported as removed: %v %v", gone, err)
+	}
+}

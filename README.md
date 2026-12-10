@@ -105,6 +105,16 @@ pausing a paused VM and resuming a running one succeed. After a VM command the a
 also reports the VM's new state, and after `full_refresh` it resends registration, every VM and
 the sync marker.
 
+`set_autostart` (not for a transient VM) and `undefine_vm` (with `require_shutoff` and the
+NVRAM, snapshot metadata and managed save options; the disks stay) edit the VM's definition.
+`create_snapshot`, `revert_snapshot` and `delete_snapshot` manage its snapshots: an internal
+snapshot needs qcow2 disks (otherwise `INVALID_STATE`), `memory` and `quiesce` need a running VM,
+and an external snapshot is disk-only with new overlay files. Reverting to, or deleting, an
+external snapshot is `UNSUPPORTED` for now (deleting only its metadata works). These need the
+optional `hypervisor.DefinitionManager` and `hypervisor.SnapshotManager` interfaces (libvirt and
+the fake agent have them). After each, the agent resends the VM and, for snapshot commands, its
+snapshot list.
+
 The agent reaches the machine only through `internal/hypervisor.Hypervisor`
 (`Registration`, `ListVMs`, `GetVM`, `StartVM`, `StopVM`; start and stop must be idempotent):
 
@@ -127,7 +137,7 @@ codes; `internal/agent` wires it to the stream.
 
 ## Developing against a local svmm-proto
 
-`go.mod` pins a release tag of `svmm-proto` (`v0.1.0`), never `main`. To work on the contract at the same
+`go.mod` pins a release tag of `svmm-proto` (`v0.2.0`), never `main`. To work on the contract at the same
 time, use a `go.work` file outside version control (`go work init . ../svmm-proto`) instead of a
 `replace`; after tagging a new proto release, `go get github.com/virtmm/svmm-proto@vX.Y.Z`.
 
@@ -143,8 +153,9 @@ Beyond registration, VM events and usage, the agent reports:
   snapshot count. `xml` is the **live** definition; for a running or paused VM whose saved
   definition differs, `inactive_xml` holds the saved one (a pending change). Without
   `inactive_xml` the two are the same.
-- **Snapshots** (`io.svmm.agent.vm_snapshots.v1`): the whole list of a VM after the sync and
-  whenever its snapshot count changes.
+- **Snapshots** (`io.svmm.agent.vm_snapshots.v1`): the whole list of a VM after the sync,
+  whenever its snapshot count changes and after a snapshot command.
+- **Host CPU vendor** (`cpu_vendor`, from libvirt's capabilities; `Fake` for the fake agent).
 - **Host resources**: NUMA topology (cells, CPUs, distances, memory), huge pages (host and per cell),
   per-device `assignable` with a reason (IOMMU, host-used devices, shared groups), and network
   detail (DHCP range, domain, static hosts, leases, IPv6).

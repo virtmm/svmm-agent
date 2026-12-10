@@ -27,6 +27,8 @@ type Outcome struct {
 	Result    *agentv1.CommandResult
 	// ChangedVM is the UUID of a VM whose state may have changed (report it).
 	ChangedVM string
+	// Snapshots asks to send the VM's snapshot list too, after the VM itself (ChangedVM).
+	Snapshots bool
 	// Volumes is a storage pool whose volumes should be reported (after listing or deleting).
 	Volumes string
 	// RemovedVM is the UUID of a VM that no longer exists (tell the server).
@@ -73,7 +75,9 @@ func IsCommand(ev *cloudeventsv1.CloudEvent) bool {
 		events.TypeDefineVM, events.TypeCreateVM, events.TypeCreateNetwork, events.TypeNetworkAction, events.TypeDeleteVM,
 		events.TypeCreatePool, events.TypePoolAction, events.TypeChangeInterface,
 		events.TypeListVolumes, events.TypeDeleteVolume, events.TypeChangeMedia,
-		events.TypeChangeDisk, events.TypeChangeFilesystem, events.TypeChangeVolume:
+		events.TypeChangeDisk, events.TypeChangeFilesystem, events.TypeChangeVolume,
+		events.TypeSetAutostart, events.TypeUndefineVM, events.TypeCreateSnapshot,
+		events.TypeRevertSnapshot, events.TypeDeleteSnapshot:
 		return true
 	}
 	return false
@@ -131,6 +135,19 @@ func (h *Handler) Handle(ctx context.Context, ev *cloudeventsv1.CloudEvent) Outc
 	case events.TypeChangeVolume:
 		out.Result, out.Volumes = h.changeVolume(ctx, ev)
 		out.Resources = out.Volumes != ""
+	case events.TypeSetAutostart:
+		out.Result, out.ChangedVM = h.setAutostart(ctx, ev)
+	case events.TypeUndefineVM:
+		out.Result, out.RemovedVM = h.undefineVM(ctx, ev)
+	case events.TypeCreateSnapshot:
+		out.Result, out.ChangedVM = h.createSnapshot(ctx, ev)
+		out.Snapshots = out.ChangedVM != ""
+	case events.TypeRevertSnapshot:
+		out.Result, out.ChangedVM = h.revertSnapshot(ctx, ev)
+		out.Snapshots = out.ChangedVM != ""
+	case events.TypeDeleteSnapshot:
+		out.Result, out.ChangedVM = h.deleteSnapshot(ctx, ev)
+		out.Snapshots = out.ChangedVM != ""
 	case events.TypeFullRefresh:
 		out.Result, out.Refresh = h.fullRefresh(ctx, ev)
 	default:

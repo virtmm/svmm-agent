@@ -471,7 +471,13 @@ func (a *Agent) runCommand(ctx context.Context, cmd *cloudeventsv1.CloudEvent, o
 	case outcome.RemovedVM != "":
 		return a.reportRemoved(ctx, out, outcome.RemovedVM)
 	case outcome.ChangedVM != "":
-		return a.reportVM(ctx, out, outcome.ChangedVM)
+		if err := a.reportVM(ctx, out, outcome.ChangedVM); err != nil {
+			return err
+		}
+		if outcome.Snapshots {
+			_, err := a.sendSnapshots(ctx, out, outcome.ChangedVM)
+			return err
+		}
 	}
 	return nil
 }

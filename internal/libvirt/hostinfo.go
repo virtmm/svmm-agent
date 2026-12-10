@@ -94,3 +94,15 @@ func hostIdentity(read readFunc, libvirtUUID string) string {
 	}
 	return libvirtUUID
 }
+
+// cpuVendor is the host CPU vendor libvirt names in its capabilities ("Intel", "AMD"); ""
+// when it does not say.
+func cpuVendor(caps string) string {
+	var doc struct {
+		Vendor string `xml:"host>cpu>vendor"`
+	}
+	if xml.Unmarshal([]byte(caps), &doc) != nil {
+		return ""
+	}
+	return strings.TrimSpace(doc.Vendor)
+}

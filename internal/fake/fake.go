@@ -61,13 +61,16 @@ type Hypervisor struct {
 	extraPools []*agentv1.HostResources_StoragePool
 	// volumes are the volumes of each pool.
 	volumes map[string][]*agentv1.PoolVolumes_Volume
+	// snaps are the snapshots of each VM in the order they were taken; the VM's snapshot_count
+	// always equals their number.
+	snaps map[string][]*agentv1.VmSnapshots_Snapshot
 }
 
 var _ hypervisor.Hypervisor = (*Hypervisor)(nil)
 
 // New creates the fake machine: every third VM starts shut off, the rest run.
 func New(cfg Config) *Hypervisor {
-	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}, volumes: fakeVolumes()}
+	h := &Hypervisor{cfg: cfg, vms: map[string]*agentv1.Vm{}, volumes: fakeVolumes(), snaps: map[string][]*agentv1.VmSnapshots_Snapshot{}}
 	h.nets = []*agentv1.HostResources_Network{
 		{
 			Name: "default", Uuid: cfg.HostUUID + "-net-default", Active: true, Persistent: true, Autostart: true,
@@ -84,6 +87,7 @@ func New(cfg Config) *Hypervisor {
 		vm := h.newVM(i, now)
 		h.vms[vm.GetUuid()] = vm
 		h.order = append(h.order, vm.GetUuid())
+		h.seedSnapshots(vm, now)
 	}
 	return h
 }
@@ -97,6 +101,12 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
 	}
 	memory := uint64(1+i%4) << 30
 	autostart, persistent := i%2 == 0, true
+	// The third VM has a raw disk, so an internal snapshot of it fails the way it does on a
+	// real host; the others have qcow2 disks.
+	format := "qcow2"
+	if i == 2 {
+		format = "raw"
+	}
 	vm := &agentv1.Vm{
 		Uuid:        uuid,
 		Name:        fmt.Sprintf("%s-vm%d", c.Hostname, i),
@@ -114,9 +124,10 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
   <vcpu>%d</vcpu>
   <os><type arch="x86_64">hvm</type></os>
   <devices>
+    <disk type="file" device="disk"><driver name="qemu" type="%s"/><source file="/fake/default/%s-vm%d.%s"/><target dev="vda" bus="virtio"/></disk>
     <interface type="network"><mac address="%s"/><source network="%s"/></interface>
   </devices>
-</domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4, h.vmMAC(i), h.firstNetwork()),
+</domain>`, c.Hostname, i, uuid, 1+i%4, 1+i%4, format, c.Hostname, i, format, h.vmMAC(i), h.firstNetwork()),
 		ObservedAt: timestamppb.New(now),
 	}
 	if i == 0 {
@@ -129,29 +140,36 @@ func (h *Hypervisor) newVM(i int, now time.Time) *agentv1.Vm {
 	return vm
 }
 
-// VMSnapshots lists the pretend snapshots of a VM: as many as its snapshot count says, each the
-// child of the one before.
-func (h *Hypervisor) VMSnapshots(_ context.Context, uuid string) (*agentv1.VmSnapshots, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	vm, ok := h.vms[uuid]
-	if !ok {
-		return nil, hypervisor.ErrNotFound
-	}
-	out := &agentv1.VmSnapshots{VmUuid: uuid}
-	for i := range vm.GetSnapshotCount() {
+// seedSnapshots gives the VM with a snapshot count its pretend snapshots, each the child of the
+// one before.
+func (h *Hypervisor) seedSnapshots(vm *agentv1.Vm, now time.Time) {
+	n := int(vm.GetSnapshotCount())
+	for i := 0; i < n; i++ {
 		s := &agentv1.VmSnapshots_Snapshot{
 			Name:        fmt.Sprintf("snap-%d", i+1),
 			Description: fmt.Sprintf("pretend snapshot %d", i+1),
 			State:       "shutoff",
-			CreatedAt:   timestamppb.New(time.Now().Add(-time.Duration(vm.GetSnapshotCount()-i) * time.Hour)),
-			Current:     i+1 == vm.GetSnapshotCount(),
+			CreatedAt:   timestamppb.New(now.Add(-time.Duration(n-i) * time.Hour)),
+			Current:     i+1 == n,
 			Kind:        "internal",
 		}
 		if i > 0 {
 			s.Parent = fmt.Sprintf("snap-%d", i)
 		}
-		out.Snapshots = append(out.Snapshots, s)
+		h.snaps[vm.GetUuid()] = append(h.snaps[vm.GetUuid()], s)
+	}
+}
+
+// VMSnapshots lists the snapshots of a VM.
+func (h *Hypervisor) VMSnapshots(_ context.Context, uuid string) (*agentv1.VmSnapshots, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if _, ok := h.vms[uuid]; !ok {
+		return nil, hypervisor.ErrNotFound
+	}
+	out := &agentv1.VmSnapshots{VmUuid: uuid}
+	for _, s := range h.snaps[uuid] {
+		out.Snapshots = append(out.Snapshots, proto.Clone(s).(*agentv1.VmSnapshots_Snapshot))
 	}
 	return out, nil
 }
@@ -174,6 +192,7 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 			Os:            &agentv1.OperatingSystem{Name: "linux", Version: "Fake Linux 1", Kernel: "6.0.0-fake", Id: "fake", VersionId: "1"},
 			CpuModel:      "Fake CPU @ 3.0GHz",
 			CpuGeneration: "Fake-CPU-v2",
+			CpuVendor:     "Fake",
 			CpuCount:      16,
 			MemoryBytes:   64 << 30,
 			Nics: []*agentv1.NetworkInterface{
@@ -235,7 +254,7 @@ func (h *Hypervisor) DeleteVM(_ context.Context, uuid string, _ bool, _ []string
 	if _, ok := h.vms[uuid]; !ok {
 		return hypervisor.Deleted{}, hypervisor.ErrNotFound
 	}
-	delete(h.vms, uuid)
+	h.forget(uuid)
 	return hypervisor.Deleted{}, nil
 }
 

@@ -13,7 +13,7 @@ import (
 type cpuConn struct{ *fakeConn }
 
 func (cpuConn) GetCapabilities() (string, error) {
-	return `<capabilities><host><uuid>h</uuid><cpu><arch>x86_64</arch><model>Cascadelake-Server</model></cpu></host></capabilities>`, nil
+	return `<capabilities><host><uuid>h</uuid><cpu><arch>x86_64</arch><model>Cascadelake-Server</model><vendor>Intel</vendor></cpu></host></capabilities>`, nil
 }
 
 func files(m map[string]string) func(string) ([]byte, error) {
@@ -51,6 +51,9 @@ func TestRegistrationReportsOSTunedAndCPUGeneration(t *testing.T) {
 	if got := reg.GetHost().GetCpuGeneration(); got != "" {
 		t.Fatalf("no host CPU in the capabilities, got %q", got)
 	}
+	if got := reg.GetHost().GetCpuVendor(); got != "" {
+		t.Fatalf("no host CPU in the capabilities, vendor %q", got)
+	}
 
 	reg, err = hv2.Registration(context.Background())
 	if err != nil {
@@ -58,6 +61,9 @@ func TestRegistrationReportsOSTunedAndCPUGeneration(t *testing.T) {
 	}
 	if got := reg.GetHost().GetCpuGeneration(); got != "Cascadelake-Server" {
 		t.Fatalf("cpu generation = %q", got)
+	}
+	if got := reg.GetHost().GetCpuVendor(); got != "Intel" {
+		t.Fatalf("cpu vendor = %q", got)
 	}
 	if os := reg.GetHost().GetOs(); os.GetId() != "fedora" || os.GetVersionId() != "42" {
 		t.Fatalf("fallback os-release: %v", os)

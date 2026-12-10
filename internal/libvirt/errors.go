@@ -40,7 +40,9 @@ func byCode(code lv.ErrorNumber) error {
 	case lv.ERR_NO_DOMAIN, lv.ERR_NO_NETWORK, lv.ERR_NO_STORAGE_POOL, lv.ERR_NO_STORAGE_VOL,
 		lv.ERR_NO_NODE_DEVICE, lv.ERR_NO_INTERFACE:
 		return hypervisor.ErrNotFound
-	case lv.ERR_OPERATION_INVALID:
+	case lv.ERR_NO_DOMAIN_SNAPSHOT:
+		return hypervisor.ErrNotFound
+	case lv.ERR_OPERATION_INVALID, lv.ERR_SNAPSHOT_REVERT_RISKY, lv.ERR_AGENT_UNRESPONSIVE, lv.ERR_AGENT_UNSYNCED:
 		return hypervisor.ErrInvalidState
 	case lv.ERR_DOM_EXIST:
 		return hypervisor.ErrAlreadyExists
@@ -69,6 +71,9 @@ func byText(msg string) error {
 	case strings.Contains(m, "already exists"), strings.Contains(m, "exists already"),
 		strings.Contains(m, "is already defined"):
 		return hypervisor.ErrAlreadyExists
+	case strings.Contains(m, "guest agent"):
+		// A quiesced snapshot with no agent in the guest, or one that does not answer.
+		return hypervisor.ErrInvalidState
 	case strings.Contains(m, "permission denied"), strings.Contains(m, "operation not permitted"):
 		return hypervisor.ErrPermissionDenied
 	case strings.Contains(m, "is in use"), strings.Contains(m, "still in use"),
