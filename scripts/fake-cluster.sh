@@ -77,7 +77,7 @@ profile_for() {
   if [ -n "$odd" ] && [ "$want" = "$i" ]; then
     local out="$dir/profile-$i.json"
     case $what in
-      cpu) jq '.registration.host.cpu_model = "Odd Silicon 9000" | .registration.host.cpu_generation = "odd-1"' "$profile" >"$out" ;;
+      cpu) jq '.registration.host.cpu_model = "Odd Silicon 9000" | .registration.host.cpu_generation = "odd-1" | .registration.host.cpu_vendor = "OddCorp"' "$profile" >"$out" ;;
       arch) jq '.registration.capabilities.guest_architectures = ["aarch64"]' "$profile" >"$out" ;;
       *) echo "-odd: what is cpu or arch" >&2; exit 2 ;;
     esac

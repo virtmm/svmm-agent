@@ -25,7 +25,7 @@ const domcapsXML = `<domainCapabilities><path>/usr/bin/qemu-system-x86_64</path>
 
 const capsWithSnapshots = `<capabilities><host><uuid>host-1</uuid></host>
 <guest><os_type>hvm</os_type><arch name="x86_64"><domain type="kvm"/></arch>
-<features><disksnapshot default='yes' toggle='no'/><externalSnapshot/></features></guest></capabilities>`
+<features><disksnapshot default='on' toggle='no'/><externalSnapshot/></features></guest></capabilities>`
 
 type capsConn struct {
 	*fakeConn

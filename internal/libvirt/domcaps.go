@@ -115,7 +115,7 @@ func snapshotFeatures(caps, arch string) (disk, external bool) {
 		if g.Arch.Name != arch {
 			continue
 		}
-		if f := g.Features.DiskSnapshot; f != nil && f.Default == "yes" {
+		if f := g.Features.DiskSnapshot; f != nil && (f.Default == "on" || f.Default == "yes") {
 			disk = true
 		}
 		if g.Features.ExternalSnapshot != nil {
