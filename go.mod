@@ -5,10 +5,10 @@ go 1.26.0
 require (
 	github.com/virtmm/svmm-proto v0.2.0
 	go.uber.org/zap v1.28.0
-	google.golang.org/grpc v1.85.0
+	google.golang.org/grpc v1.85.1
 	google.golang.org/protobuf v1.36.12
-	libvirt.org/go/libvirt v1.12009.0
-	libvirt.org/go/libvirtxml v1.12008.0
+	libvirt.org/go/libvirt v1.12010.0
+	libvirt.org/go/libvirtxml v1.12010.0
 )
 
 require (
