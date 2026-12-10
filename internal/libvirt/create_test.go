@@ -217,3 +217,71 @@ func (c *fakeConn) ListVolumes(pool string, limit int) ([]libvirt.VolumeInfo, bo
 	}
 	return vols, false, nil
 }
+
+// tuned is a system connection to a host with the NUMA layout of numaCaps: CPUs 0-2 on nodes 0
+// and 1, 2 MiB pages and 1 GiB pages on node 0.
+func tuned() (*libvirt.Hypervisor, *fakeConn) {
+	c := &fakeConn{dom: fakeDomain{uuid: "x", name: "y"}}
+	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return topoConn{fakeConn: c, caps: numaCaps}, nil })
+	return hv, c
+}
+
+func TestCreateVMTuningIsCheckedAgainstTheHostBeforeAnythingIsMade(t *testing.T) {
+	hv, c := tuned()
+	s := newSpec()
+	s.Vcpus = 2
+	s.Tuning = &agentv1.VmSpec_Tuning{VcpuPins: []*agentv1.VmSpec_VcpuPin{{Vcpu: 0, HostCpus: "7"}}}
+
+	_, err := hv.CreateVM(context.Background(), s, false)
+	if !errors.Is(err, domainxml.ErrInvalidSpec) || !strings.Contains(err.Error(), "no CPU 7") {
+		t.Fatalf("got %v", err)
+	}
+	// Refused before the disk was made, so nothing needs cleaning up.
+	if len(c.volumes) != 0 || len(c.defined) != 0 || len(c.deleted) != 0 {
+		t.Fatalf("volumes=%v defined=%v deleted=%v", c.volumes, c.defined, c.deleted)
+	}
+
+	// A CPU the host has, pinned on node 1, with 1 GiB pages the host offers, goes through.
+	node := uint32(1)
+	s.Tuning = &agentv1.VmSpec_Tuning{
+		VcpuPins:    []*agentv1.VmSpec_VcpuPin{{Vcpu: 0, HostCpus: "2"}, {Vcpu: 1, HostCpus: "2"}},
+		NumaCells:   []*agentv1.VmSpec_NumaCell{{Id: 0, Vcpus: "0-1", MemoryBytes: s.MemoryBytes, HostNode: &node}},
+		HugepageKib: 1048576,
+	}
+	if _, err := hv.CreateVM(context.Background(), s, false); err != nil {
+		t.Fatal(err)
+	}
+	x := c.defined[0]
+	for _, want := range []string{`<vcpupin vcpu="1" cpuset="2">`, `nodeset="1"`, `<page size="1048576" unit="KiB">`} {
+		if !strings.Contains(x, want) {
+			t.Errorf("missing %s in\n%s", want, x)
+		}
+	}
+}
+
+func TestCreateVMTuningOnAHostWithoutNUMAInfoOnlyChecksTheShape(t *testing.T) {
+	c := &fakeConn{dom: fakeDomain{uuid: "x", name: "y"}} // the plain fake reports no NUMA cells
+	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+	s := newSpec()
+	s.Tuning = &agentv1.VmSpec_Tuning{EmulatorCpus: "40-41"}
+	if _, err := hv.CreateVM(context.Background(), s, false); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c.defined[0], `<emulatorpin cpuset="40-41">`) {
+		t.Fatalf("xml = %s", c.defined[0])
+	}
+}
+
+func TestCreateVMTuningIsRefusedOnASessionConnection(t *testing.T) {
+	hv, c := newHV(lv.DOMAIN_SHUTOFF) // a user session
+	s := newSpec()
+	s.Tuning = &agentv1.VmSpec_Tuning{HugepageKib: 2048}
+	if _, err := hv.CreateVM(context.Background(), s, false); !errors.Is(err, domainxml.ErrInvalidSpec) || len(c.volumes) != 0 {
+		t.Fatalf("got %v volumes=%v", err, c.volumes)
+	}
+	// The settings that need no privilege still work there.
+	s.Tuning = &agentv1.VmSpec_Tuning{Vhostmd: true, NoBalloon: true}
+	if _, err := hv.CreateVM(context.Background(), s, false); err != nil {
+		t.Fatal(err)
+	}
+}

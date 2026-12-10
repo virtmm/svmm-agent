@@ -44,6 +44,9 @@ type Host struct {
 	// Session is true for a user (qemu:///session) connection: it has no virtual networks, so a new
 	// VM gets user-mode networking.
 	Session bool
+	// Topology is the host's CPUs, NUMA nodes and huge page sizes, when known; tuning is checked
+	// against it.
+	Topology *HostTopology
 }
 
 // ErrInvalidSpec wraps every validation failure.

@@ -46,6 +46,10 @@ func (h *Hypervisor) CreateVM(ctx context.Context, spec *agentv1.VmSpec, start b
 	}
 	host := hostFor(caps)
 	host.Session = strings.Contains(h.uri, "/session")
+	host.Topology = tuningTopology(caps)
+	if err := domainxml.ValidateTuning(spec, host); err != nil {
+		return hypervisor.VMRef{}, err
+	}
 
 	// Refuse a name that is taken before creating anything.
 	if d, err := c.LookupDomainByName(spec.GetName()); err == nil {

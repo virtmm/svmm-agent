@@ -29,6 +29,9 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 	if err := Validate(spec); err != nil {
 		return "", err
 	}
+	if err := ValidateTuning(spec, host); err != nil {
+		return "", err
+	}
 	arm := host.Arch == "aarch64"
 	if host.Arch != "x86_64" && !arm {
 		return "", fmt.Errorf("%w: creating VMs on %q hosts is not supported yet", ErrInvalidSpec, host.Arch)
@@ -210,6 +213,7 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 		Backend: &libvirtxml.DomainRNGBackend{Random: &libvirtxml.DomainRNGBackendRandom{Device: "/dev/urandom"}},
 	}}
 
+	applyTuning(dom, spec, host)
 	return dom.Marshal()
 }
 

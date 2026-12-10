@@ -4,10 +4,12 @@ import (
 	"encoding/xml"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/virtmm/svmm-agent/internal/domainxml"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 	lv "libvirt.org/go/libvirt"
 )
@@ -176,4 +178,32 @@ func capsCells(caps string) []capsCell {
 		out = append(out, cell)
 	}
 	return out
+}
+
+// tuningTopology is the part of the host's layout a VM's tuning is checked against: the CPUs and
+// NUMA nodes the capabilities list and the huge page sizes the cells offer. nil when the
+// capabilities say nothing, so that an unknown host is not refused.
+func tuningTopology(caps string) *domainxml.HostTopology {
+	cells := capsCells(caps)
+	if len(cells) == 0 {
+		return nil
+	}
+	top := &domainxml.HostTopology{}
+	sizes := map[uint64]bool{}
+	for _, cell := range cells {
+		top.Nodes = append(top.Nodes, cell.id)
+		for _, cpu := range cell.cpus {
+			top.CPUs = append(top.CPUs, int(cpu))
+		}
+		for _, size := range cell.pageSizes {
+			if size >= minHugePageKiB {
+				sizes[size] = true
+			}
+		}
+	}
+	slices.Sort(top.CPUs)
+	for _, size := range sortedSizes(sizes) {
+		top.HugePageKiB = append(top.HugePageKiB, uint32(size))
+	}
+	return top
 }
