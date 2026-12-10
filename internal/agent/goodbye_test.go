@@ -37,6 +37,11 @@ func stopAgent(t *testing.T, opts agent.Options) *agentv1.Goodbye {
 	if _, err := events.ParseRegistration(next(t, srv.got)); err != nil {
 		t.Fatal(err)
 	}
+	// Stop only once the agent is idle in its loop, which its first heartbeat shows. Cancelling
+	// while it is still sending its startup reports fails those sends and skips the goodbye,
+	// which a slow machine makes likely.
+	for ev := next(t, srv.got); ev.GetType() != events.TypeHeartbeat; ev = next(t, srv.got) {
+	}
 	cancel()
 	g := goodbyeFrom(t, srv.got)
 	if err := <-done; err != context.Canceled {
