@@ -4,14 +4,11 @@ The SVMM agent runs on a compute node and talks to the SVMM server over **gRPC**
 The wire contract (CloudEvents carried on one bidirectional stream) lives in
 [svmm-proto](https://github.com/virtmm/svmm-proto).
 
-**Status:** skeleton. The agent connects, sends a heartbeat on an interval and reconnects
-with exponential backoff. Libvirt functionality is being moved over piece by piece from
-the retired `amqp-libvirt-bridge` agent (VM and network status, commands, storage). See
-[Moving functionality](#moving-functionality).
+**Status:** working agent for libvirt hosts. It registers the host (hardware, capabilities, topology, NUMA, devices, networks, pools), reports every VM and its changes (libvirt events, with a periodic comparison as the safety net), usage, addresses and snapshots, announces a deliberate stop (`goodbye`) and carries out the server's commands (VM lifecycle, create and define, disks, interfaces, CD-ROM, shared directories, volumes, pools, networks, snapshots, autostart, undefine, consoles). Most commands are tested with mocks and the fake agent; what was tried on a real libvirt host is listed in the server's `TODO.md`. See [Moving functionality](#moving-functionality) for what is left of the old bridge.
 
 ## Build and run
 
-Requires Go 1.24+.
+Requires the Go version in `go.mod` (1.26) and, for the real agent, the libvirt development headers (see *Building and CI*).
 
 ```
 make build
@@ -84,6 +81,10 @@ the agent id must be that name (the agent refuses to start otherwise). TLS 1.3 i
 only the given CA is trusted. Make certificates by hand with `SVMM/scripts/dev-pki.sh`; see the wiki
 Installation guide.
 
+## Building and CI
+
+The libvirt bindings are cgo, so building needs the libvirt development headers and `pkg-config` (`libvirt-devel` on SUSE and RHEL, `libvirt-dev` on Debian and Ubuntu); the CI workflow installs `libvirt-dev`. `make lint` fails when `gofmt -l` lists a file or `go vet` complains; `make test` is `go test -race -cover ./...` (keep 80% or more; the `libvirt` package is lower because of the real cgo adapter, everything else is tested with mocks).
+
 ## Layout
 
 ```
@@ -96,8 +97,7 @@ internal/transport/    TLS credentials (mutual TLS, CA pinning)
 ## Commands
 
 The server sends commands on the same stream; the agent answers each with exactly one
-`command.result` carrying the command's id. Implemented: `ping`, `start_vm`, `stop_vm`,
-`reboot_vm`, `pause_vm`, `resume_vm`, `open_console`, `define_vm`, `create_vm`, `create_network`, `network_action` and `full_refresh` (message definitions in `svmm-proto`).
+`command.result` carrying the command's id. Implemented: `ping`, `start_vm`, `stop_vm`, `reboot_vm`, `pause_vm`, `resume_vm`, `open_console`, `define_vm`, `create_vm`, `delete_vm`, `undefine_vm`, `set_autostart`, `change_disk`, `change_interface`, `change_media`, `change_filesystem`, `list_volumes`, `change_volume`, `delete_volume`, `create_pool`, `pool_action`, `create_network`, `network_action`, `create_snapshot`, `revert_snapshot`, `delete_snapshot` and `full_refresh` (message definitions in `svmm-proto`).
 `open_console` (VNC, system connections only) answers first, then opens a `ConsoleTunnel` stream
 and relays to the VM's VNC unix socket or loopback port; the fake agent takes `-vnc-addr` for this.
 A state the command does not allow (rebooting a VM that is shut off) fails with `INVALID_STATE`;
@@ -127,6 +127,10 @@ The agent reaches the machine only through `internal/hypervisor.Hypervisor`
 `internal/commands` runs one command (with a 60 s timeout) and maps hypervisor errors to result
 codes; `internal/agent` wires it to the stream.
 
+### VM tuning (SAP and other pinned workloads)
+
+`create_vm` accepts `VmSpec.Tuning` (proto v0.3.0, see `svmm-proto/docs/tuning.md`): vCPU topology, `vcpupin`, `emulatorpin`, I/O threads, guest NUMA cells (optionally bound strictly to a host node), huge pages, locked memory, no balloon, cache passthrough and the vhostmd channel. `internal/domainxml/tuning.go` validates it and `internal/libvirt/topology.go` (`tuningTopology`) gives it the host's CPUs, NUMA nodes and huge page sizes, so a request the host cannot honour is refused *before* the disk is created. A session connection refuses pinning, huge pages and locked memory. A spec without tuning builds the same XML as before. The host side of vhostmd and the operating systems that have it are in the wiki page *SAP workloads*.
+
 ## Moving functionality
 
 1. Define the message in `svmm-proto` (see its `docs/adding-a-message.md`) and tag a release.
@@ -137,9 +141,11 @@ codes; `internal/agent` wires it to the stream.
 
 ## Developing against a local svmm-proto
 
-`go.mod` pins a release tag of `svmm-proto` (`v0.2.0`), never `main`. To work on the contract at the same
+`go.mod` pins a release tag of `svmm-proto` (`v0.3.0`), never `main`. To work on the contract at the same
 time, use a `go.work` file outside version control (`go work init . ../svmm-proto`) instead of a
 `replace`; after tagging a new proto release, `go get github.com/virtmm/svmm-proto@vX.Y.Z`.
+
+A `go.work` in the folder *above* the repositories (`use ./svmm-agent`, `use ./svmm-proto`) keeps it out of every repository. Test the pin itself with `GOWORK=off go test ./...`, so a workspace cannot hide a wrong tag. Commit the agent after the proto tag exists, or CI fails on messages the old tag lacks.
 
 ## License
 
