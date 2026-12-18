@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"path"
 	"regexp"
 	"strings"
 
@@ -138,12 +137,7 @@ func addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock)
 		}
 		spec.Path = cmd.GetPath()
 		spec.Block = strings.HasPrefix(spec.Path, "/dev/")
-		if spec.Format == "" {
-			spec.Format = "raw"
-			if path.Ext(spec.Path) == ".qcow2" {
-				spec.Format = "qcow2"
-			}
-		}
+		spec.Format = cmp.Or(spec.Format, domainxml.PathFormat(spec.Path))
 	case pool != "" && vol != "":
 		if !domainxml.ValidVolumeName(vol) {
 			return fmt.Errorf("%w: %q is not a valid volume name", domainxml.ErrInvalidSpec, vol)

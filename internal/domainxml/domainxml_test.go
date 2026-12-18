@@ -245,3 +245,27 @@ func TestSpecUUID(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildExistingDiskKeepsItsFormat(t *testing.T) {
+	for _, tc := range []struct{ path, want string }{
+		{"/var/lib/libvirt/images/base-overlay.qcow2", "qcow2"},
+		{"/srv/images/IMPORTED.QCOW2", "qcow2"},
+		{"/var/lib/libvirt/images/disk.img", "raw"},
+		{"/dev/vg0/sap01", "raw"},
+	} {
+		s := spec()
+		s.Disk = &agentv1.VmSpec_Disk{Kind: agentv1.VmSpec_Disk_KIND_EXISTING, Path: tc.path}
+		out, err := domainxml.Build(s, domainxml.Host{Arch: "x86_64", KVM: true}, tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var d libvirtxml.Domain
+		if err := d.Unmarshal(out); err != nil {
+			t.Fatal(err)
+		}
+		disk := d.Devices.Disks[len(d.Devices.Disks)-1]
+		if disk.Driver.Type != tc.want {
+			t.Errorf("%s: driver type %q, want %q", tc.path, disk.Driver.Type, tc.want)
+		}
+	}
+}

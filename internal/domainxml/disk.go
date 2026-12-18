@@ -2,6 +2,7 @@ package domainxml
 
 import (
 	"encoding/xml"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -142,6 +143,16 @@ func BuildFilesystem(s FilesystemShare) (string, error) {
 	}
 	out, _ := xml.Marshal(fs)
 	return string(out), nil
+}
+
+// PathFormat is the image format of a file given by path, from its extension: qcow2 for
+// ".qcow2" (in any case), raw for anything else, block devices included. The agent never
+// probes the content: a guest can write a qcow2 header into a raw disk.
+func PathFormat(p string) string {
+	if strings.EqualFold(path.Ext(p), ".qcow2") {
+		return "qcow2"
+	}
+	return "raw"
 }
 
 // ValidVolumeName reports whether name is a usable volume name.

@@ -139,9 +139,9 @@ func Build(spec *agentv1.VmSpec, host Host, diskPath string) (string, error) {
 		})
 	}
 	if HasDisk(spec) {
-		format := "raw"
-		if spec.GetDisk().GetKind() != agentv1.VmSpec_Disk_KIND_EXISTING {
-			format = VolumeFormat(spec)
+		format := VolumeFormat(spec)
+		if spec.GetDisk().GetKind() == agentv1.VmSpec_Disk_KIND_EXISTING {
+			format = PathFormat(diskPath)
 		}
 		disk := libvirtxml.DomainDisk{
 			Device: "disk",
