@@ -10,6 +10,7 @@ import (
 	lv "libvirt.org/go/libvirt"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
+	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
 )
 
 func diskXML(device, path, extra string) string {
@@ -121,5 +122,95 @@ func TestDeleteVMRemovesExactlyTheChosenDisks(t *testing.T) {
 	}
 	if len(c.removedByPath) != 2 {
 		t.Fatalf("deleted through libvirt: %v", c.removedByPath)
+	}
+}
+
+// What another VM needs is looked for as for a volume: in the running VM too, and below its disks.
+func TestDeletingADiskKeepsWhatAnotherVMNeeds(t *testing.T) {
+	ctx := context.Background()
+	const own = "/images/own.qcow2"
+	top := domainWith(qemuDisk("file", "qcow2", `file="/images/top.qcow2"`, ""))
+	for name, tc := range map[string]struct {
+		other   fakeDomain
+		refused bool
+	}{
+		"only in the running VM": {other: fakeDomain{uuid: "vm-2", configXML: domainWith(), xml: domainWith(diskXML("disk", own, ""))}},
+		"found by qemu-img":      {other: fakeDomain{uuid: "vm-2", configXML: top}},
+		"VM not readable":        {other: fakeDomain{uuid: "vm-2", xmlErr: errors.New("boom")}, refused: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hv, c := newHV(lv.DOMAIN_SHUTOFF)
+			c.dom.configXML = `<domain><devices><disk type="file" device="disk"><source file="` + own + `"/><target dev="vda"/></disk></devices></domain>`
+			c.others = []fakeDomain{tc.other}
+			before := c.dom.configXML
+			hv.SetToolRunner(func(_ string, args ...string) ([]byte, error) {
+				if args[len(args)-1] == "/images/top.qcow2" {
+					return []byte(`{"format":"qcow2","full-backing-filename":"` + own + `"}`), nil
+				}
+				return []byte(`{"format":"qcow2"}`), nil
+			})
+			err := hv.ChangeDisk(ctx, &agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_REMOVE, Target: "vda", DeleteImage: true})
+			if (err != nil) != tc.refused || (len(c.detached) == 0) != tc.refused || len(c.removedByPath) != 0 {
+				t.Fatalf("remove disk: err = %v, detached %v, removed %v", err, c.detached, c.removedByPath)
+			}
+			c.dom.configXML = before
+			got, err := hv.DeleteVM(ctx, "vm-1", true, nil, false)
+			if (err != nil) != tc.refused || (c.undefined == 0) != tc.refused || len(c.removedByPath) != 0 {
+				t.Fatalf("delete VM: err = %v, undefined %d, removed %v", err, c.undefined, c.removedByPath)
+			}
+			if !tc.refused && !reflect.DeepEqual(got.Kept, []string{own + " (used by another VM)"}) {
+				t.Fatalf("kept = %v", got.Kept)
+			}
+		})
+	}
+}
+
+// vda is built on base.qcow2, which is also the disk vdb: what is taken with vdb must not break vda.
+func TestTheBaseOfADiskThatStaysIsKept(t *testing.T) {
+	ctx := context.Background()
+	const base = "/images/base.qcow2"
+	for name, tc := range map[string]struct {
+		top, reason string
+	}{
+		"base":      {`{"format":"qcow2","full-backing-filename":"` + base + `"}`, "a disk that stays needs it"},
+		"data file": {`{"format":"qcow2","format-specific":{"data":{"data-file":"base.qcow2"}}}`, "a disk that stays needs it"},
+		"unread":    {"", "/images/top.qcow2 cannot be read"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hv, c := newHV(lv.DOMAIN_SHUTOFF)
+			c.dom.configXML = domainWith(
+				qemuDisk("file", "qcow2", `file="/images/top.qcow2"`, `<target dev="vda"/>`),
+				qemuDisk("file", "qcow2", `file="`+base+`"`, `<target dev="vdb"/>`))
+			hv.SetToolRunner(func(_ string, args ...string) ([]byte, error) {
+				switch {
+				case args[len(args)-1] != "/images/top.qcow2":
+					return []byte(`{"format":"qcow2"}`), nil
+				case tc.top == "":
+					return nil, errors.New("exit status 1")
+				}
+				return []byte(tc.top), nil
+			})
+			err := hv.ChangeDisk(ctx, &agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_REMOVE, Target: "vdb", DeleteImage: true})
+			if !errors.Is(err, hypervisor.ErrInUse) || !strings.Contains(err.Error(), tc.reason) || len(c.detached) != 0 || len(c.removedByPath) != 0 {
+				t.Fatalf("remove disk: err = %v, detached %v, removed %v", err, c.detached, c.removedByPath)
+			}
+			for _, snapshotFiles := range []bool{false, true} {
+				got, err := hv.DeleteVM(ctx, "vm-1", false, []string{base}, snapshotFiles)
+				if err != nil || len(c.removedByPath) != 0 || len(got.Kept) != 1 || !strings.Contains(got.Kept[0], base+" (") || !strings.Contains(got.Kept[0], tc.reason) {
+					t.Fatalf("delete VM (snapshot files %v): err = %v, removed %v, kept %v", snapshotFiles, err, c.removedByPath, got.Kept)
+				}
+			}
+			// Without named paths a read-only disk stays too, and with it what it needs.
+			all := c.dom.configXML
+			c.dom.configXML = strings.Replace(all, `<target dev="vda"/>`, `<target dev="vda"/><readonly/>`, 1)
+			if got, err := hv.DeleteVM(ctx, "vm-1", true, nil, false); err != nil || len(c.removedByPath) != 0 || len(got.Kept) != 2 {
+				t.Fatalf("read-only top: err = %v, removed %v, kept %v", err, c.removedByPath, got.Kept)
+			}
+			c.dom.configXML = all
+			// With both chosen nothing stays, so both go.
+			if got, err := hv.DeleteVM(ctx, "vm-1", false, []string{"/images/top.qcow2", base}, false); err != nil || len(got.Removed) != 2 {
+				t.Fatalf("both chosen: err = %v, got %v", err, got)
+			}
+		})
 	}
 }

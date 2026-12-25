@@ -190,6 +190,7 @@ func TestRemoveDisk(t *testing.T) {
 		t.Fatalf("%v %v", err, c.detached)
 	}
 	// A running VM still has the image open: it is not deleted under it.
+	c.dom.configXML = disksXML
 	if err := rm("vdb", true); !errors.Is(err, hypervisor.ErrInvalidState) || len(c.removedByPath) != 0 {
 		t.Fatalf("running: %v %v", err, c.removedByPath)
 	}
@@ -202,7 +203,7 @@ func TestRemoveDisk(t *testing.T) {
 	if err := rm("vda", true); err != nil || len(c.removedByPath) != 1 {
 		t.Fatalf("%v %v", err, c.removedByPath)
 	}
-	c.others = nil
+	c.others, c.dom.configXML = nil, disksXML
 	c.removeByPathOf = map[string]error{"/pool/a.qcow2": errors.New("busy")}
 	if err := rm("vda", true); err == nil || !strings.Contains(err.Error(), "removed") {
 		t.Fatalf("delete failure: %v", err)

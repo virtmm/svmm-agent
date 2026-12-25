@@ -102,7 +102,7 @@ type Hypervisor interface {
 	// there were more). ErrNotFound for an unknown pool.
 	Volumes(ctx context.Context, pool string) (*agentv1.PoolVolumes, error)
 	// DeleteVolume deletes a volume no VM of the host uses. ErrNotFound for an unknown pool
-	// or volume, ErrInvalidState for one that is a VM's disk.
+	// or volume, ErrInUse for one that a VM or another image of the pool needs.
 	DeleteVolume(ctx context.Context, pool, name string) error
 	// ChangeMedia inserts the image at path in a VM's CD-ROM drive, or ejects it when path is
 	// empty, in the running VM and the saved definition. ErrNotFound for an unknown VM or drive.

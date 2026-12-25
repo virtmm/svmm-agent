@@ -533,13 +533,18 @@ func (h *Hypervisor) lookup(uuid string) (Domain, error) {
 	}
 	d, err := c.LookupDomain(uuid)
 	if err != nil {
-		var lerr lv.Error
-		if errors.As(err, &lerr) && lerr.Code == lv.ERR_NO_DOMAIN {
+		if isNoDomain(err) {
 			return nil, hypervisor.ErrNotFound
 		}
 		return nil, err
 	}
 	return d, nil
+}
+
+// isNoDomain tells a VM that does not exist from any other failure.
+func isNoDomain(err error) bool {
+	var lerr lv.Error
+	return errors.As(err, &lerr) && lerr.Code == lv.ERR_NO_DOMAIN
 }
 
 func active(d Domain) bool {

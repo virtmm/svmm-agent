@@ -92,7 +92,7 @@ func (h *Hypervisor) ChangeDisk(_ context.Context, cmd *agentv1.ChangeDiskComman
 			if cmd.GetOp() == agentv1.ChangeDiskCommand_OP_EDIT {
 				return editDisk(c, cfg, cur, cmd)
 			}
-			return removeDisk(c, d, cfg, cur, cmd)
+			return h.removeDisk(c, d, cfg, cur, cmd)
 		}
 		return hypervisor.ErrUnsupported
 	})
@@ -240,28 +240,32 @@ func editDisk(c Conn, cfg string, cur diskBlock, cmd *agentv1.ChangeDiskCommand)
 	return redefine(c, strings.Replace(cfg, cur.text, x, 1))
 }
 
-func removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.ChangeDiskCommand) error {
+func (h *Hypervisor) removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.ChangeDiskCommand) error {
 	src, block := cur.source()
-	var shared map[string]bool
+	var shared imageUsers
 	if cmd.GetDeleteImage() && src != "" && !block {
 		if active(d) {
 			return fmt.Errorf("%w: shut the VM off to delete the image of a disk", hypervisor.ErrInvalidState)
 		}
+		// Everything is checked before the disk goes, so a refusal changes nothing.
+		walk := h.chainWalker()
 		var err error
-		if shared, err = usedByOthers(c, cmd.GetVmUuid()); err != nil {
+		if shared, err = usedByOthers(c, cmd.GetVmUuid(), walk); err != nil {
 			return err
+		}
+		rest, err := disks(strings.Replace(cfg, cur.text, "", 1))
+		if err != nil {
+			return err
+		}
+		if reason := neededBy(c, rest, walk)(src); reason != "" && shared.user(src) == "" {
+			return fmt.Errorf("%w: %s cannot be deleted (%s); remove the disk without deleting its image", hypervisor.ErrInUse, src, reason)
 		}
 	}
 	if err := d.DetachDevice(cur.text, active(d)); err != nil {
 		return err
 	}
-	if shared == nil || shared[src] {
+	if shared == nil || shared.user(src) != "" {
 		return nil
-	}
-	for _, b := range diskBlocks(strings.Replace(cfg, cur.text, "", 1)) {
-		if other, _ := b.source(); other == src {
-			return nil // another disk of this VM still uses it
-		}
 	}
 	if err := c.DeleteVolumeByPath(src); err != nil {
 		return fmt.Errorf("the disk was removed, but its image %s was not deleted: %w", src, err)

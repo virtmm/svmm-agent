@@ -5,6 +5,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	lv "libvirt.org/go/libvirt"
@@ -51,8 +52,8 @@ func (h *Hypervisor) Volumes(_ context.Context, pool string) (*agentv1.PoolVolum
 	return out, nil
 }
 
-// DeleteVolume deletes a volume that no VM of this host uses as a disk. A volume in use gives
-// ErrInvalidState, naming the VM.
+// DeleteVolume deletes a volume that no VM of this host and no image of its pool needs. A volume in
+// use gives ErrInUse, naming the VM or the image.
 func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
 	c, err := h.connection()
 	if err != nil {
@@ -78,8 +79,8 @@ func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
 	if err := volumeInPool(c, pool, path); err != nil {
 		return err
 	}
-	if vm := vmUsing(c, path); vm != "" {
-		return fmt.Errorf("%w: the volume is a disk of %s", hypervisor.ErrInUse, vm)
+	if err := h.checkUnused(c, path, vols); err != nil {
+		return err
 	}
 	if err := c.DeleteVolume(pool, name); err != nil {
 		if isNoStorage(err) {
@@ -90,29 +91,43 @@ func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
 	return nil
 }
 
-// vmUsing is the name of a VM that has path as a disk or CD-ROM image, or "".
-func vmUsing(c Conn, path string) string {
-	doms, err := c.ListDomains()
+// checkUnused refuses a volume of the pool that a VM of this host needs, as a disk or below one, or
+// that another image of the pool is built on. It also refuses when a VM, or the image of one, cannot
+// be read. An image that no VM uses and cannot be read does not count.
+func (h *Hypervisor) checkUnused(c Conn, path string, vols []VolumeInfo) error {
+	users, named, err := namedImages(c, "")
 	if err != nil {
-		return ""
+		return err
 	}
-	user := ""
-	for _, d := range doms {
-		cfg, xerr := d.ConfigXML()
-		name, _ := d.Name()
-		_ = d.Free()
-		if xerr != nil || user != "" {
+	walk := h.chainWalker()
+	// What the definitions say is enough most times, and needs no image read.
+	if users.user(path) == "" {
+		if err := users.addChains(named, walk); err != nil {
+			return err
+		}
+	}
+	if vm := users.user(path); vm != "" {
+		return fmt.Errorf("%w: the volume is a disk of %s, or is below one", hypervisor.ErrInUse, vm)
+	}
+	target := realPath(path)
+	for _, v := range vols {
+		// The images of the VMs were read above, as the format the VM gives them. Of the others only
+		// those libvirt knows to be of a format that can have a base are read.
+		if slices.Contains([]string{"", "raw", "iso"}, v.Format) || realPath(v.Path) == target || users.user(v.Path) != "" {
 			continue
 		}
-		if dks, err := disks(cfg); err == nil {
-			for _, dk := range dks {
-				if dk.Source.File == path {
-					user = name
-				}
+		below, data, err := walk(v.Path, v.Format)
+		for _, f := range append(below, data...) {
+			if realPath(f) == target {
+				return fmt.Errorf("%w: the image %s is built on the volume", hypervisor.ErrInUse, v.Name)
 			}
 		}
+		// Without qemu-img, or with storage that hangs, nothing is known of any image.
+		if errors.Is(err, hypervisor.ErrUnsupported) || errors.Is(err, errNoAnswer) {
+			return fmt.Errorf("cannot tell which images are built on the volume: %w", err)
+		}
 	}
-	return user
+	return nil
 }
 
 // ChangeMedia inserts the image at path in the CD-ROM drive target of a VM, or ejects it when

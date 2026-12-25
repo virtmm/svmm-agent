@@ -1,9 +1,13 @@
 package libvirt
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // toolPaths are where distributions put programs that are not on the PATH of most: virtiofsd in
@@ -28,9 +32,25 @@ func lookTool(name string) (string, error) {
 	return "", err
 }
 
+// infoTimeout is how long `qemu-img info` may take. It only reads headers, so more than this means
+// storage that does not answer (a hung NFS mount), which would stop the agent: commands run one at
+// a time. The other tools have no limit, because a commit can take hours.
+var infoTimeout = 30 * time.Second
+
+var errNoAnswer = errors.New("the storage may be hanging")
+
 // runTool runs a helper program and returns what it printed.
 func runTool(path string, args ...string) ([]byte, error) {
-	return exec.Command(path, args...).Output()
+	if len(args) == 0 || args[0] != "info" {
+		return exec.Command(path, args...).Output()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), infoTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, path, args...).Output()
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("no answer in %s: %w", infoTimeout, errNoAnswer)
+	}
+	return out, err
 }
 
 // imageFormatsOfInterest are the disk image formats worth offering, in the order shown.

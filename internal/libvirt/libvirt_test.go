@@ -31,6 +31,8 @@ type fakeDomain struct {
 
 	rebooted, suspended, resumed *int
 	createErr                    error
+	// xmlErr makes both definitions unreadable.
+	xmlErr error
 }
 
 func (d fakeDomain) UUID() (string, error) { return d.uuid, nil }
@@ -39,13 +41,16 @@ func (d fakeDomain) Info() (*lv.DomainInfo, error) {
 	return &lv.DomainInfo{State: d.state, NrVirtCpu: 2, MaxMem: 1024}, nil
 }
 func (d fakeDomain) XML() (string, error) {
+	if d.xmlErr != nil {
+		return "", d.xmlErr
+	}
 	if d.xml != "" {
 		return d.xml, nil
 	}
 	return "<domain/>", nil
 }
 func (d fakeDomain) ConfigXML() (string, error) {
-	if d.configXML != "" {
+	if d.configXML != "" && d.xmlErr == nil {
 		return d.configXML, nil
 	}
 	return d.XML()
@@ -78,6 +83,7 @@ func (d fakeDomain) AttachDevice(xml string, live bool) error {
 func (d fakeDomain) DetachDevice(xml string, live bool) error {
 	if d.conn != nil {
 		d.conn.detached = append(d.conn.detached, xml)
+		d.conn.dom.configXML = strings.Replace(d.conn.dom.configXML, xml, "", 1)
 		d.conn.devLive = append(d.conn.devLive, live)
 	}
 	return nil
@@ -138,6 +144,8 @@ type fakeConn struct {
 	resizeErr                      error
 	// poolInfos is what ListStoragePools answers.
 	poolInfos []libvirt.PoolInfo
+	// listErr makes ListDomains fail.
+	listErr error
 }
 
 const caps = `<capabilities><host><uuid>host-1</uuid></host>
@@ -163,6 +171,9 @@ func (c *fakeConn) GetMaxVcpus(string) (int, error)               { return 512, 
 func (c *fakeConn) IsAlive() (bool, error)                        { return true, nil }
 func (c *fakeConn) Close() error                                  { return nil }
 func (c *fakeConn) ListDomains() ([]libvirt.Domain, error) {
+	if c.listErr != nil {
+		return nil, c.listErr
+	}
 	doms := []libvirt.Domain{c.domain()}
 	for _, o := range c.others {
 		doms = append(doms, o)
@@ -199,6 +210,8 @@ func newHVWith(c libvirt.Conn) (*libvirt.Hypervisor, libvirt.Conn) {
 		}
 		return "", errors.New("not found")
 	})
+	// The images of the tests do not exist: qemu-img finds nothing below them.
+	hv.SetToolRunner(func(string, ...string) ([]byte, error) { return []byte(`{"format":"qcow2"}`), nil })
 	return hv, c
 }
 
