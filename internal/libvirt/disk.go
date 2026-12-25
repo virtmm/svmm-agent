@@ -80,7 +80,12 @@ func (h *Hypervisor) ChangeDisk(_ context.Context, cmd *agentv1.ChangeDiskComman
 		list := diskBlocks(cfg)
 		switch cmd.GetOp() {
 		case agentv1.ChangeDiskCommand_OP_ADD:
-			return addDisk(c, d, cmd, list)
+			// A disk that only the running VM has also keeps its name.
+			live, err := d.XML()
+			if err != nil {
+				return err
+			}
+			return addDisk(c, d, cmd, append(list, diskBlocks(live)...))
 		case agentv1.ChangeDiskCommand_OP_EDIT, agentv1.ChangeDiskCommand_OP_REMOVE:
 			cur, ok := findDisk(list, cmd.GetTarget())
 			if !ok {
@@ -252,7 +257,11 @@ func removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.Change
 			return err
 		}
 	}
-	if err := d.DetachDevice(cur.text, active(d)); err != nil {
+	err := detach(d, cur.text, "the disk "+cur.dev(), func(domainXML string) (bool, error) {
+		_, there := findDisk(diskBlocks(domainXML), cur.dev())
+		return there, nil
+	})
+	if err != nil {
 		return err
 	}
 	if shared == nil || shared[src] {
@@ -267,6 +276,43 @@ func removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.Change
 		return fmt.Errorf("the disk was removed, but its image %s was not deleted: %w", src, err)
 	}
 	return nil
+}
+
+// detach takes a device out of the running VM and then out of the saved definition. The guest has
+// to release it, and libvirt answers without an error when it does not: one that is paused, still
+// booting or without an OS keeps it. Then nothing is saved, so the removal can be tried again.
+func detach(d Domain, deviceXML, what string, in func(domainXML string) (bool, error)) error {
+	if det, ok := d.(domainDetails); ok {
+		if persistent, err := det.Persistent(); err == nil && !persistent {
+			return fmt.Errorf("%w: a transient VM has no saved definition to change", hypervisor.ErrInvalidState)
+		}
+	}
+	if active(d) {
+		there, err := inRunning(d, in)
+		if err != nil {
+			return err
+		}
+		if there {
+			if err := d.DetachDevice(deviceXML, true); err != nil {
+				return err
+			}
+			if there, err = inRunning(d, in); err != nil {
+				return err
+			}
+			if there {
+				return fmt.Errorf("%w: the guest has not released %s; try again when its system is running, or shut the VM off", hypervisor.ErrBusy, what)
+			}
+		}
+	}
+	return d.DetachDevice(deviceXML, false)
+}
+
+func inRunning(d Domain, in func(string) (bool, error)) (bool, error) {
+	now, err := d.XML()
+	if err != nil {
+		return false, err
+	}
+	return in(now)
 }
 
 // redefine saves a changed domain definition. A running VM keeps its live settings.

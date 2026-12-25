@@ -24,7 +24,7 @@ var (
 	// ErrInUse means something else uses the target: a volume that is a VM's disk, a pool a VM
 	// has a disk in.
 	ErrInUse = errors.New("in use")
-	// ErrBusy means another operation holds the target right now.
+	// ErrBusy means another operation, or the guest, holds the target right now.
 	ErrBusy = errors.New("busy")
 	// ErrNoSpace means the host ran out of room.
 	ErrNoSpace = errors.New("no space left")

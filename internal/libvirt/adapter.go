@@ -411,7 +411,10 @@ func (d *realDomain) AttachDevice(xml string, live bool) error {
 }
 
 func (d *realDomain) DetachDevice(xml string, live bool) error {
-	return d.DetachDeviceFlags(xml, deviceFlags(live))
+	if live {
+		return d.DetachDeviceFlags(xml, lv.DOMAIN_DEVICE_MODIFY_LIVE)
+	}
+	return d.DetachDeviceFlags(xml, lv.DOMAIN_DEVICE_MODIFY_CONFIG)
 }
 
 type realPool struct{ *lv.StoragePool }

@@ -39,6 +39,9 @@ func (d fakeDomain) Info() (*lv.DomainInfo, error) {
 	return &lv.DomainInfo{State: d.state, NrVirtCpu: 2, MaxMem: 1024}, nil
 }
 func (d fakeDomain) XML() (string, error) {
+	if d.conn != nil && d.conn.released {
+		return "<domain/>", nil
+	}
 	if d.xml != "" {
 		return d.xml, nil
 	}
@@ -79,6 +82,7 @@ func (d fakeDomain) DetachDevice(xml string, live bool) error {
 	if d.conn != nil {
 		d.conn.detached = append(d.conn.detached, xml)
 		d.conn.devLive = append(d.conn.devLive, live)
+		d.conn.released = live && !d.conn.guestKeeps
 	}
 	return nil
 }
@@ -121,18 +125,20 @@ type fakeConn struct {
 
 	nets map[string]*fakeNet
 
-	undefined      int
-	poolVols       map[string][]libvirt.VolumeInfo
-	volumeErr2     error
-	pools          map[string]*fakePool
-	attached       []string
-	detached       []string
-	devLive        []bool
-	updates        []string
-	updateLive     []bool
-	others         []fakeDomain
-	removedByPath  []string
-	removeByPathOf map[string]error
+	undefined  int
+	poolVols   map[string][]libvirt.VolumeInfo
+	volumeErr2 error
+	pools      map[string]*fakePool
+	attached   []string
+	detached   []string
+	// guestKeeps: the guest does not release a device; released: it did, the running VM lost it.
+	guestKeeps, released bool
+	devLive              []bool
+	updates              []string
+	updateLive           []bool
+	others               []fakeDomain
+	removedByPath        []string
+	removeByPathOf       map[string]error
 	// resized, cloned, grown and backed record the volume and block-resize calls.
 	resized, cloned, grown, backed []string
 	resizeErr                      error

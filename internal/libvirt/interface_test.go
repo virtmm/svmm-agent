@@ -70,12 +70,12 @@ func TestAddInterfaceRefusals(t *testing.T) {
 
 func TestRemoveAndUnplugInterface(t *testing.T) {
 	hv, c := newHV(lv.DOMAIN_RUNNING)
-	c.dom.configXML = nicsXML
+	c.dom.xml, c.dom.configXML = nicsXML, nicsXML
 	ctx := context.Background()
 	if err := hv.ChangeInterface(ctx, nicCmd(agentv1.ChangeInterfaceCommand_OP_REMOVE, "52:54:00:00:00:02")); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.detached) != 1 || !strings.Contains(c.detached[0], "br0") || !c.devLive[0] {
+	if len(c.detached) != 2 || !strings.Contains(c.detached[0], "br0") || !c.devLive[0] || c.devLive[1] {
 		t.Fatalf("detached %v", c.detached)
 	}
 	down := nicCmd(agentv1.ChangeInterfaceCommand_OP_SET_LINK, "52:54:00:00:00:01")

@@ -107,7 +107,11 @@ func (h *Hypervisor) ChangeInterface(_ context.Context, cmd *agentv1.ChangeInter
 			if err != nil {
 				return err
 			}
-			return d.DetachDevice(x, live)
+			return detach(d, x, "the NIC "+mac, func(domainXML string) (bool, error) {
+				now, err := domainNICs(domainXML)
+				_, there := findNIC(now, mac)
+				return there, err
+			})
 		case agentv1.ChangeInterfaceCommand_OP_SET_LINK:
 			spec.LinkDown = !cmd.GetLinkUp()
 			x, err := domainxml.BuildInterface(spec)

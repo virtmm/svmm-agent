@@ -183,10 +183,11 @@ func TestEditDisk(t *testing.T) {
 func TestRemoveDisk(t *testing.T) {
 	ctx := context.Background()
 	hv, c := diskHV(lv.DOMAIN_RUNNING)
+	c.dom.xml = disksXML
 	rm := func(target string, del bool) error {
 		return hv.ChangeDisk(ctx, &agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_REMOVE, Target: target, DeleteImage: del})
 	}
-	if err := rm("vdb", false); err != nil || len(c.detached) != 1 || !strings.Contains(c.detached[0], "/pool/b.img") || !c.devLive[0] || len(c.removedByPath) != 0 {
+	if err := rm("vdb", false); err != nil || len(c.detached) != 2 || !strings.Contains(c.detached[0], "/pool/b.img") || !c.devLive[0] || c.devLive[1] || len(c.removedByPath) != 0 {
 		t.Fatalf("%v %v", err, c.detached)
 	}
 	// A running VM still has the image open: it is not deleted under it.
@@ -194,7 +195,8 @@ func TestRemoveDisk(t *testing.T) {
 		t.Fatalf("running: %v %v", err, c.removedByPath)
 	}
 	hv, c = diskHV(lv.DOMAIN_SHUTOFF)
-	if err := rm("vdb", true); err != nil || len(c.removedByPath) != 1 || c.removedByPath[0] != "/pool/b.img" {
+	c.dom.xml = disksXML
+	if err := rm("vdb", true); err != nil || len(c.devLive) != 1 || c.devLive[0] || len(c.removedByPath) != 1 || c.removedByPath[0] != "/pool/b.img" {
 		t.Fatalf("%v %v", err, c.removedByPath)
 	}
 	// An image another VM uses stays.
@@ -218,6 +220,43 @@ func TestRemoveDisk(t *testing.T) {
 	}
 	if err := hv.ChangeDisk(ctx, &agentv1.ChangeDiskCommand{VmUuid: "nope", Op: agentv1.ChangeDiskCommand_OP_ADD}); !errors.Is(err, hypervisor.ErrNotFound) {
 		t.Fatalf("no vm: %v", err)
+	}
+}
+
+// A guest that is paused, still booting or without an OS keeps the disk and libvirt gives no
+// error. The saved definition must keep it too, so that the removal can be tried again.
+func TestRemoveDeviceTheGuestKeeps(t *testing.T) {
+	ctx := context.Background()
+	hv, c := diskHV(lv.DOMAIN_RUNNING)
+	both := strings.Replace(disksXML, "</devices>", nicsXML[strings.Index(nicsXML, "<interface"):strings.Index(nicsXML, "</devices>")]+"</devices>", 1)
+	c.dom.xml, c.dom.configXML = both, both
+	for name, rm := range map[string]func() error{
+		"disk": func() error {
+			return hv.ChangeDisk(ctx, &agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_REMOVE, Target: "vdb"})
+		},
+		"nic": func() error {
+			return hv.ChangeInterface(ctx, nicCmd(agentv1.ChangeInterfaceCommand_OP_REMOVE, "52:54:00:00:00:02"))
+		},
+	} {
+		c.detached, c.devLive, c.guestKeeps, c.released = nil, nil, true, false
+		if err := rm(); !errors.Is(err, hypervisor.ErrBusy) || len(c.devLive) != 1 || !c.devLive[0] {
+			t.Errorf("%s kept: %v, live %v", name, err, c.devLive)
+		}
+		// The guest released it after the answer: only the saved definition is left to change.
+		c.released = true
+		if err := rm(); err != nil || len(c.devLive) != 2 || c.devLive[1] {
+			t.Errorf("%s again: %v, live %v", name, err, c.devLive)
+		}
+	}
+}
+
+// The running VM can have a disk that the saved definition does not.
+func TestAddDiskSkipsTheNamesOfTheRunningVM(t *testing.T) {
+	hv, c := diskHV(lv.DOMAIN_RUNNING)
+	c.dom.xml = strings.Replace(disksXML, `dev="vdb"`, `dev="vdc"`, 1)
+	err := hv.ChangeDisk(context.Background(), &agentv1.ChangeDiskCommand{VmUuid: "vm-1", Op: agentv1.ChangeDiskCommand_OP_ADD, Path: "/pool/x.qcow2"})
+	if err != nil || !strings.Contains(c.attached[0], `dev="vdd"`) {
+		t.Fatalf("%v %v", err, c.attached)
 	}
 }
 

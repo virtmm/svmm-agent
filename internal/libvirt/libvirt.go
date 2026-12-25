@@ -98,9 +98,11 @@ type Domain interface {
 	// UpdateDevice changes a device of the saved definition and, when live is set, of the
 	// running VM too.
 	UpdateDevice(xml string, live bool) error
-	// AttachDevice and DetachDevice add or remove a device in the saved definition and, when
-	// live is set, in the running VM too.
+	// AttachDevice adds a device to the saved definition and, when live is set, to the running
+	// VM too.
 	AttachDevice(xml string, live bool) error
+	// DetachDevice removes a device from the running VM when live is set, else from the saved
+	// definition (see detach).
 	DetachDevice(xml string, live bool) error
 	// BlockResize grows the disk with the image at path, in the running VM, to size bytes.
 	BlockResize(path string, size uint64) error
