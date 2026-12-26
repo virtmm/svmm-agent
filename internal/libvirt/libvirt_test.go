@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
 	"github.com/virtmm/svmm-agent/internal/libvirt"
 	agentv1 "github.com/virtmm/svmm-proto/gen/go/svmm/agent/v1"
@@ -138,6 +140,8 @@ type fakeConn struct {
 	resizeErr                      error
 	// poolInfos is what ListStoragePools answers.
 	poolInfos []libvirt.PoolInfo
+	// anyPool is set once VolumeAt has answered with a volume of the pool "any".
+	anyPool bool
 }
 
 const caps = `<capabilities><host><uuid>host-1</uuid></host>
@@ -152,16 +156,37 @@ func (c *fakeConn) GetCapabilities() (string, error) { return caps, nil }
 func (c *fakeConn) DomainCapabilities(string, string) (string, error) {
 	return "", errors.New("no domain capabilities")
 }
-func (c *fakeConn) DomainStats() ([]libvirt.DomainStat, error)    { return nil, nil }
-func (c *fakeConn) ListNodeDevices() ([]string, error)            { return c.nodeDevs, nil }
-func (c *fakeConn) ListNetworks() ([]libvirt.NetworkInfo, error)  { return nil, nil }
-func (c *fakeConn) ListStoragePools() ([]libvirt.PoolInfo, error) { return c.poolInfos, nil }
-func (c *fakeConn) GetLibVersion() (uint32, error)                { return 10010002, nil }
-func (c *fakeConn) GetVersion() (uint32, error)                   { return 9001000, nil }
-func (c *fakeConn) GetType() (string, error)                      { return "QEMU", nil }
-func (c *fakeConn) GetMaxVcpus(string) (int, error)               { return 512, nil }
-func (c *fakeConn) IsAlive() (bool, error)                        { return true, nil }
-func (c *fakeConn) Close() error                                  { return nil }
+func (c *fakeConn) DomainStats() ([]libvirt.DomainStat, error)   { return nil, nil }
+func (c *fakeConn) ListNodeDevices() ([]string, error)           { return c.nodeDevs, nil }
+func (c *fakeConn) ListNetworks() ([]libvirt.NetworkInfo, error) { return nil, nil }
+
+// VolumeAt answers for any path: a volume with no backing file, of the pool that lists it or else of
+// an LVM pool the host then has too. The pool-only contract wraps fakeConn to know exactly which
+// paths are volumes.
+func (c *fakeConn) VolumeAt(path string) (libvirt.VolumeRef, error) {
+	for pool, vols := range c.poolVols {
+		for _, v := range vols {
+			if v.Path == path {
+				return libvirt.VolumeRef{Pool: pool, Path: path}, nil
+			}
+		}
+	}
+	c.anyPool = true
+	return libvirt.VolumeRef{Pool: "any", Path: path}, nil
+}
+
+func (c *fakeConn) ListStoragePools() ([]libvirt.PoolInfo, error) {
+	if c.anyPool {
+		return append(slices.Clone(c.poolInfos), libvirt.PoolInfo{Name: "any", XML: `<pool type="logical"><name>any</name></pool>`}), nil
+	}
+	return c.poolInfos, nil
+}
+func (c *fakeConn) GetLibVersion() (uint32, error)  { return 10010002, nil }
+func (c *fakeConn) GetVersion() (uint32, error)     { return 9001000, nil }
+func (c *fakeConn) GetType() (string, error)        { return "QEMU", nil }
+func (c *fakeConn) GetMaxVcpus(string) (int, error) { return 512, nil }
+func (c *fakeConn) IsAlive() (bool, error)          { return true, nil }
+func (c *fakeConn) Close() error                    { return nil }
 func (c *fakeConn) ListDomains() ([]libvirt.Domain, error) {
 	doms := []libvirt.Domain{c.domain()}
 	for _, o := range c.others {
@@ -193,13 +218,26 @@ func newHV(state lv.DomainState) (*libvirt.Hypervisor, *fakeConn) {
 // newHVWith is a Hypervisor over any Conn.
 func newHVWith(c libvirt.Conn) (*libvirt.Hypervisor, libvirt.Conn) {
 	hv := libvirt.New("qemu:///session", func(string) (libvirt.Conn, error) { return c, nil })
+	return plainImages(hv), c
+}
+
+// plainImages gives the host qemu-img and swtpm only, and makes qemu-img info find a plain
+// image of the format its name says at every path, so the pool path check passes for the fake's volumes. Other helper
+// programs fail.
+func plainImages(hv *libvirt.Hypervisor) *libvirt.Hypervisor {
 	hv.SetToolFinder(func(name string) (string, error) {
 		if name == "qemu-img" || name == "swtpm" {
 			return "/usr/bin/" + name, nil
 		}
 		return "", errors.New("not found")
 	})
-	return hv, c
+	hv.SetToolRunner(func(_ string, args ...string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "info" {
+			return []byte(`{"format":"` + domainxml.PathFormat(args[len(args)-1]) + `"}`), nil
+		}
+		return nil, errors.New("no helper programs in tests")
+	})
+	return hv
 }
 
 func TestRegistrationReportsHostFromLibvirt(t *testing.T) {

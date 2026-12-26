@@ -121,6 +121,15 @@ func (h *Hypervisor) ChangeMedia(_ context.Context, uuid, target, path string) e
 	if path != "" && (!strings.HasPrefix(path, "/") || strings.ContainsAny(path, "\x00\n")) {
 		return fmt.Errorf("%w: the image needs an absolute path", hypervisor.ErrInvalidState)
 	}
+	if path != "" {
+		c, err := h.connection()
+		if err != nil {
+			return err
+		}
+		if err := h.checkPoolPath(c, path, "raw"); err != nil {
+			return err
+		}
+	}
 	return h.withDomain(uuid, func(d Domain) error {
 		cfg, err := d.ConfigXML()
 		if err != nil {

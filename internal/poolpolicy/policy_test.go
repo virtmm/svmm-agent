@@ -196,3 +196,39 @@ func TestOutsideSaysWhichPoolsAreNotUnderARoot(t *testing.T) {
 		}
 	}
 }
+
+// The kernel follows a link before a "..": the path is judged by the file it opens.
+func TestInPoolFollowsLinksBeforeDotDot(t *testing.T) {
+	tmp := t.TempDir()
+	for _, d := range []string{"pool/sub", "outside/deep"} {
+		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"pool/disk", "outside/disk"} {
+		if err := os.WriteFile(filepath.Join(tmp, f), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{"pool/link": "outside/deep", "poollink": "pool", "up": "pool/sub"} {
+		if err := os.Symlink(filepath.Join(tmp, target), filepath.Join(tmp, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		pool, volume string
+		ok           bool
+	}{
+		{"/pool", "/pool/sub/../disk", true},
+		{"/poollink", "/poollink/disk", true},
+		{"/poollink", "/poollink/new", true},
+		{"/up/..", "/up/../disk", true}, // a pool whose own path goes up from a link
+		{"/pool", "/pool/link/../disk", false},
+		{"/pool", "/pool/link/../new", false},
+		{"/pool", "/pool/none/../disk", false},
+	} {
+		if err := InPool(tmp+tc.pool, tmp+tc.volume); (err == nil) != tc.ok {
+			t.Errorf("InPool(%s, %s) = %v, want ok %v", tc.pool, tc.volume, err, tc.ok)
+		}
+	}
+}

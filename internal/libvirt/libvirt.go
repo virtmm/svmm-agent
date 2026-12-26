@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -79,6 +80,9 @@ type Conn interface {
 	ResizeVolume(pool, name string, capacity uint64) error
 	// CloneVolume copies a volume to newName in newPool as format, and returns the path of the copy.
 	CloneVolume(pool, name, newPool, newName, format string) (string, error)
+	// VolumeAt describes the storage pool volume that is the file or block device at path.
+	// A path no active pool holds gives an error for which isNoStorage is true.
+	VolumeAt(path string) (VolumeRef, error)
 	IsAlive() (bool, error)
 	Close() error
 }
@@ -130,8 +134,8 @@ type Hypervisor struct {
 	// findTool locates a helper program on the host (exec.LookPath).
 	findTool func(string) (string, error)
 
-	// runTool runs a helper program and returns its output.
-	runTool func(path string, args ...string) ([]byte, error)
+	// runToolAs runs a helper program, as another user when one is given, and returns its output.
+	runToolAs func(as *syscall.Credential, path string, args ...string) ([]byte, error)
 
 	// readFile reads host files such as /etc/os-release (os.ReadFile).
 	readFile readFunc
@@ -166,7 +170,7 @@ func New(uri string, dial Dialer) *Hypervisor {
 	}
 	// The default root is a valid one; a host that wants others calls SetPoolPolicy.
 	pools, _ := poolpolicy.New([]string{poolpolicy.DefaultRoot})
-	return &Hypervisor{uri: uri, dial: dial, findTool: lookTool, runTool: runTool, readFile: os.ReadFile, statFile: os.Stat, copyFile: copyFileOS, removeFile: os.Remove, sysRoot: "/sys", pools: pools}
+	return &Hypervisor{uri: uri, dial: dial, findTool: lookTool, runToolAs: runToolAs, readFile: os.ReadFile, statFile: os.Stat, copyFile: copyFileOS, removeFile: os.Remove, sysRoot: "/sys", pools: pools}
 }
 
 // SetPoolPolicy sets where directory and NFS pools may be made (the administrator's pool roots).
@@ -269,7 +273,7 @@ func (h *Hypervisor) Registration(context.Context) (*agentv1.Registration, error
 // exec.LookPath). For tests.
 // SetToolRunner replaces how helper programs are run (default exec.Command). For tests.
 func (h *Hypervisor) SetToolRunner(run func(path string, args ...string) ([]byte, error)) {
-	h.runTool = run
+	h.runToolAs = func(_ *syscall.Credential, path string, args ...string) ([]byte, error) { return run(path, args...) }
 }
 
 // SetHTTPClient replaces the client downloads use (default: public addresses only). For tests.

@@ -707,3 +707,41 @@ func withSnapshot(d *realDomain, name string, fn func(*lv.DomainSnapshot) (strin
 	defer func() { _ = s.Free() }()
 	return fn(s)
 }
+
+// VolumeAt finds the pool volume at path. A miss refreshes every active pool once and looks
+// again: a file copied in behind libvirt's back appears after a refresh.
+func (c *realConn) VolumeAt(path string) (VolumeRef, error) {
+	vol, err := c.LookupStorageVolByPath(path)
+	if err != nil && isNoStorage(err) {
+		if pools, lerr := c.ListAllStoragePools(lv.CONNECT_LIST_STORAGE_POOLS_ACTIVE); lerr == nil {
+			for i := range pools {
+				_ = pools[i].Refresh(0)
+				_ = pools[i].Free()
+			}
+		}
+		vol, err = c.LookupStorageVolByPath(path)
+	}
+	if err != nil {
+		return VolumeRef{}, err
+	}
+	defer func() { _ = vol.Free() }()
+	ref := VolumeRef{Path: path}
+	if p, err := vol.LookupPoolByVolume(); err == nil {
+		ref.Pool, _ = p.GetName()
+		_ = p.Free()
+	}
+	desc, err := vol.GetXMLDesc(0)
+	if err != nil {
+		return VolumeRef{}, err
+	}
+	var doc struct {
+		Backing struct {
+			Path string `xml:"path"`
+		} `xml:"backingStore"`
+	}
+	if err := xml.Unmarshal([]byte(desc), &doc); err != nil {
+		return VolumeRef{}, err
+	}
+	ref.Backing = doc.Backing.Path
+	return ref, nil
+}

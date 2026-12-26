@@ -235,7 +235,7 @@ func (h *Hypervisor) cloneDisks(c Conn, dom *libvirtxml.Domain, cmd *agentv1.Clo
 		if err != nil {
 			return nil, fmt.Errorf("%w: qemu-img is not installed, so the images cannot be checked", hypervisor.ErrUnsupported)
 		}
-		run := func(args ...string) ([]byte, error) { return h.runTool(qemuImg, args...) }
+		run := h.imageRunner(qemuImg)
 		if err := imagecheck.Check(run, d.vol.Path, "qcow2", 0); err != nil {
 			return nil, refuseSpec("disk %s: %v", filepath.Base(d.vol.Path), err)
 		}

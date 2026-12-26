@@ -189,7 +189,7 @@ func TestCreateVMExistingDiskAndUnsupportedArch(t *testing.T) {
 	}
 
 	arm := &fakeConn{dom: fakeDomain{uuid: "x", name: "y"}}
-	hv = libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return riscConn{arm}, nil })
+	hv = plainImages(libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return riscConn{arm}, nil }))
 	if _, err := hv.CreateVM(context.Background(), newSpec(), false); !errors.Is(err, domainxml.ErrInvalidSpec) || len(arm.volumes) != 0 && len(arm.deleted) == 0 {
 		t.Fatalf("arch: %v volumes=%v deleted=%v", err, arm.volumes, arm.deleted)
 	}
@@ -213,7 +213,7 @@ func (piConn) GetCapabilities() (string, error) {
 
 func TestCreateVMOnARMHostBuildsAarch64(t *testing.T) {
 	pi := &fakeConn{dom: fakeDomain{uuid: "x", name: "y"}}
-	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return piConn{pi}, nil })
+	hv := plainImages(libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return piConn{pi}, nil }))
 	if _, err := hv.CreateVM(context.Background(), newSpec(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +251,7 @@ func (c *fakeConn) ListVolumes(pool string, limit int) ([]libvirt.VolumeInfo, bo
 // and 1, 2 MiB pages and 1 GiB pages on node 0.
 func tuned() (*libvirt.Hypervisor, *fakeConn) {
 	c := &fakeConn{dom: fakeDomain{uuid: "x", name: "y"}}
-	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return topoConn{fakeConn: c, caps: numaCaps}, nil })
+	hv := plainImages(libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return topoConn{fakeConn: c, caps: numaCaps}, nil }))
 	return hv, c
 }
 
@@ -290,7 +290,7 @@ func TestCreateVMTuningIsCheckedAgainstTheHostBeforeAnythingIsMade(t *testing.T)
 
 func TestCreateVMTuningOnAHostWithoutNUMAInfoOnlyChecksTheShape(t *testing.T) {
 	c := &fakeConn{dom: fakeDomain{uuid: "x", name: "y"}} // the plain fake reports no NUMA cells
-	hv := libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil })
+	hv := plainImages(libvirt.New("qemu:///system", func(string) (libvirt.Conn, error) { return c, nil }))
 	s := newSpec()
 	s.Tuning = &agentv1.VmSpec_Tuning{EmulatorCpus: "40-41"}
 	if _, err := hv.CreateVM(context.Background(), s, false); err != nil {

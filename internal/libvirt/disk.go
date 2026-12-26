@@ -80,7 +80,7 @@ func (h *Hypervisor) ChangeDisk(_ context.Context, cmd *agentv1.ChangeDiskComman
 		list := diskBlocks(cfg)
 		switch cmd.GetOp() {
 		case agentv1.ChangeDiskCommand_OP_ADD:
-			return addDisk(c, d, cmd, list)
+			return h.addDisk(c, d, cmd, list)
 		case agentv1.ChangeDiskCommand_OP_EDIT, agentv1.ChangeDiskCommand_OP_REMOVE:
 			cur, ok := findDisk(list, cmd.GetTarget())
 			if !ok {
@@ -120,7 +120,7 @@ func nextDev(list []diskBlock, bus string) string {
 	return ""
 }
 
-func addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock) error {
+func (h *Hypervisor) addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock) error {
 	if err := domainxml.CheckDiskOptions(cmd.GetCache(), cmd.GetDiscard(), cmd.GetIo()); err != nil {
 		return err
 	}
@@ -138,6 +138,9 @@ func addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock)
 		spec.Path = cmd.GetPath()
 		spec.Block = strings.HasPrefix(spec.Path, "/dev/")
 		spec.Format = cmp.Or(spec.Format, domainxml.PathFormat(spec.Path))
+		if err := h.checkPoolPath(c, spec.Path, spec.Format); err != nil {
+			return err
+		}
 	case pool != "" && vol != "":
 		if !domainxml.ValidVolumeName(vol) {
 			return fmt.Errorf("%w: %q is not a valid volume name", domainxml.ErrInvalidSpec, vol)
@@ -174,6 +177,9 @@ func addDisk(c Conn, d Domain, cmd *agentv1.ChangeDiskCommand, list []diskBlock)
 			}
 			spec.Path = vols[found].Path
 			spec.Format = cmp.Or(spec.Format, vols[found].Format, "raw")
+			if err := h.checkPoolPath(c, spec.Path, spec.Format); err != nil {
+				return err
+			}
 			spec.Block = strings.HasPrefix(spec.Path, "/dev/")
 		}
 	default:

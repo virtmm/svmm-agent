@@ -225,7 +225,7 @@ func (h *Hypervisor) chainWalker() func(string) []string {
 	if err != nil {
 		return func(string) []string { return nil }
 	}
-	run := func(args ...string) ([]byte, error) { return h.runTool(qemuImg, args...) }
+	run := h.imageRunner(qemuImg)
 	return func(top string) []string {
 		var out []string
 		for cur := top; len(out) < maxChain; {

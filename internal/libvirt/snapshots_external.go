@@ -58,7 +58,7 @@ func (h *Hypervisor) planExternal(c Conn, d Domain, def libvirtxml.DomainSnapsho
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: qemu-img is not installed, and external snapshots need it", hypervisor.ErrUnsupported)
 	}
-	run := func(args ...string) ([]byte, error) { return h.runTool(qemuImg, args...) }
+	run := h.imageRunner(qemuImg)
 	if active(d) {
 		return nil, "", fmt.Errorf("%w: the VM must be shut off to change an external snapshot", hypervisor.ErrInvalidState)
 	}

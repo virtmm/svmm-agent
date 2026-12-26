@@ -76,7 +76,7 @@ func (h *Hypervisor) downloadVolume(ctx context.Context, c Conn, cmd *agentv1.Ch
 	}
 
 	// No cap on the virtual size: a qcow2 is sparse, and its size is only a claim.
-	run := func(args ...string) ([]byte, error) { return h.runTool(qemuImg, args...) }
+	run := h.imageRunner(qemuImg)
 	if err := imagecheck.Check(run, tmp.Name(), format, 0); err != nil {
 		return "", refuse("%v", err)
 	}

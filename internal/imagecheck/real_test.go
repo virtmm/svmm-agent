@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -16,7 +17,9 @@ func realRunner(t *testing.T) Runner {
 	if err != nil {
 		t.Skip("qemu-img is not installed")
 	}
-	return func(args ...string) ([]byte, error) { return exec.Command(path, args...).Output() }
+	return func(_ *syscall.Credential, args ...string) ([]byte, error) {
+		return exec.Command(path, args...).Output()
+	}
 }
 
 func qemu(t *testing.T, args ...string) {
@@ -78,5 +81,23 @@ func TestRealQemuImg(t *testing.T) {
 	}
 	if err := Check(run, p("plain.qcow2"), "qcow2", 1<<20); !errors.Is(err, ErrRefused) {
 		t.Errorf("a 10 MiB disk over a 1 MiB limit: %v", err)
+	}
+	if b, d, err := Links(run, p("datafile.qcow2")); err != nil || b != "" || d != p("data.raw") {
+		t.Errorf("Links of a qcow2 with a data file = %q %q %v", b, d, err)
+	}
+	if b, d, err := Links(run, p("backed.qcow2")); err != nil || b != p("host-file") || d != "" {
+		t.Errorf("Links of a backed qcow2 = %q %q %v", b, d, err)
+	}
+	if b, d, err := Links(run, p("plain.qcow2")); err != nil || b != "" || d != "" {
+		t.Errorf("Links of a plain qcow2 = %q %q %v", b, d, err)
+	}
+	// A VMDK in one file lists itself as its extent; a flat one names another file.
+	qemu(t, "create", "-f", "vmdk", p("one.vmdk"), "10M")
+	qemu(t, "create", "-f", "vmdk", "-o", "subformat=monolithicFlat", p("flat.vmdk"), "10M")
+	if _, _, err := Links(run, p("one.vmdk")); err != nil {
+		t.Errorf("Links of a VMDK in one file: %v", err)
+	}
+	if _, _, err := Links(run, p("flat.vmdk")); !errors.Is(err, ErrRefused) {
+		t.Errorf("Links of a VMDK with its data in another file: %v", err)
 	}
 }

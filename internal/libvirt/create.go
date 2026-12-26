@@ -19,14 +19,17 @@ import (
 const maxDefineXML = 1 << 20
 
 // DefineVM defines a VM from raw XML. The XML is not parsed into a model and
-// written back: libvirt gets exactly what the operator wrote. We only check that
-// it is well formed and a <domain>, to fail early with a clear message.
+// written back: libvirt gets exactly what the operator wrote. We check that it is
+// well formed and a <domain>, and that every disk source is a storage pool volume.
 func (h *Hypervisor) DefineVM(_ context.Context, domXML string, start bool) (hypervisor.VMRef, error) {
 	if err := checkDomainXML(domXML); err != nil {
 		return hypervisor.VMRef{}, err
 	}
 	c, err := h.connection()
 	if err != nil {
+		return hypervisor.VMRef{}, err
+	}
+	if err := h.checkDomainDisks(c, domXML); err != nil {
 		return hypervisor.VMRef{}, err
 	}
 	return defineAndStart(nil, c, domXML, start)
@@ -58,6 +61,17 @@ func (h *Hypervisor) CreateVM(ctx context.Context, spec *agentv1.VmSpec, start b
 	}
 	if err := domainxml.ValidateHostDevices(spec, host); err != nil {
 		return hypervisor.VMRef{}, err
+	}
+	// An existing disk and an ISO must be pool volumes, backing chain included.
+	if domainxml.HasDisk(spec) && !domainxml.NewDisk(spec) {
+		if err := h.checkPoolPath(c, spec.GetDisk().GetPath(), domainxml.PathFormat(spec.GetDisk().GetPath())); err != nil {
+			return hypervisor.VMRef{}, err
+		}
+	}
+	if src := spec.GetSource(); src.GetKind() == agentv1.VmSpec_InstallSource_KIND_ISO {
+		if err := h.checkPoolPath(c, src.GetPath(), "raw"); err != nil {
+			return hypervisor.VMRef{}, err
+		}
 	}
 
 	// Refuse a name that is taken before creating anything.

@@ -146,9 +146,9 @@ func InPool(pool, volume string) error {
 }
 
 // resolve is filepath.EvalSymlinks for a path that may not exist: the part that exists is
-// resolved and the rest is appended. A link that points nowhere is an error.
+// resolved and the rest is appended. A link that points nowhere is an error. So is a ".." in a path
+// that does not exist: cleaning drops it as text, but the kernel follows a link before it goes up.
 func resolve(p string) (string, error) {
-	p = filepath.Clean(p)
 	r, err := filepath.EvalSymlinks(p)
 	if err == nil {
 		return r, nil
@@ -156,6 +156,10 @@ func resolve(p string) (string, error) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
+	if slices.Contains(strings.Split(p, "/"), "..") {
+		return "", fmt.Errorf("cannot tell where the \"..\" in %q leads: %w", p, err)
+	}
+	p = filepath.Clean(p)
 	if _, lerr := os.Lstat(p); lerr == nil {
 		return "", fmt.Errorf("%q is a symbolic link that points nowhere", p)
 	}

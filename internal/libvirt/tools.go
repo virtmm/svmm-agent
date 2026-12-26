@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 )
 
 // toolPaths are where distributions put programs that are not on the PATH of most: virtiofsd in
@@ -28,9 +29,19 @@ func lookTool(name string) (string, error) {
 	return "", err
 }
 
-// runTool runs a helper program and returns what it printed.
-func runTool(path string, args ...string) ([]byte, error) {
-	return exec.Command(path, args...).Output()
+// runToolAs runs a helper program and returns what it printed. It runs as the user as, without
+// supplementary groups, or as the agent's own user when as is nil.
+func runToolAs(as *syscall.Credential, path string, args ...string) ([]byte, error) {
+	cmd := exec.Command(path, args...)
+	if as != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: as}
+	}
+	return cmd.Output()
+}
+
+// runTool runs a helper program as the agent's own user.
+func (h *Hypervisor) runTool(path string, args ...string) ([]byte, error) {
+	return h.runToolAs(nil, path, args...)
 }
 
 // imageFormatsOfInterest are the disk image formats worth offering, in the order shown.
