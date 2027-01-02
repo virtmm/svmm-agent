@@ -161,7 +161,7 @@ func (c *realConn) CreateVolume(pool, name, format string, capacity uint64) (str
 	if active, err := p.IsActive(); err == nil && !active {
 		return "", fmt.Errorf("storage pool %q is not active", pool)
 	}
-	vol, err := p.StorageVolCreateXML(volumeXML(name, format, capacity), 0)
+	vol, err := p.StorageVolCreateXML(volumeXML(name, format, capacity, newVolumeOwner(p)), 0)
 	if err != nil {
 		return "", err
 	}
@@ -238,13 +238,42 @@ func (c *realConn) DeleteVolume(pool, name string) error {
 	return vol.Delete(0)
 }
 
+// volumeOwner is the user and group that make the file of a new volume.
+type volumeOwner struct {
+	Owner int `xml:"owner"`
+	Group int `xml:"group"`
+}
+
+// newVolumeOwner is the owner of the directory of an NFS pool, nil for any other pool. An NFS
+// server does not let root write (root_squash, its default), so libvirt has to make the file as a
+// user that can, and it does that only for a volume that names its owner.
+func newVolumeOwner(p *lv.StoragePool) *volumeOwner {
+	desc, err := p.GetXMLDesc(0)
+	if err != nil {
+		return nil // the creation itself says what is wrong
+	}
+	return ownerOfPool(desc)
+}
+
+func ownerOfPool(desc string) *volumeOwner {
+	var pool struct {
+		Type  string       `xml:"type,attr"`
+		Owner *volumeOwner `xml:"target>permissions"`
+	}
+	if xml.Unmarshal([]byte(desc), &pool) != nil || pool.Type != "netfs" || pool.Owner == nil || pool.Owner.Owner <= 0 {
+		return nil
+	}
+	return pool.Owner
+}
+
 // volumeXML describes a new volume. Names are validated by domainxml, and the
 // XML is built with the encoder so nothing needs escaping by hand.
-func volumeXML(name, format string, capacity uint64) string {
+func volumeXML(name, format string, capacity uint64, owner *volumeOwner) string {
 	type target struct {
 		Format struct {
 			Type string `xml:"type,attr"`
 		} `xml:"format"`
+		Owner *volumeOwner `xml:"permissions"`
 	}
 	vol := struct {
 		XMLName  xml.Name `xml:"volume"`
@@ -253,10 +282,14 @@ func volumeXML(name, format string, capacity uint64) string {
 			Unit  string `xml:"unit,attr"`
 			Value uint64 `xml:",chardata"`
 		} `xml:"capacity"`
-		Target target `xml:"target"`
+		Allocation *uint64 `xml:"allocation"`
+		Target     target  `xml:"target"`
 	}{Name: name}
 	vol.Capacity.Unit, vol.Capacity.Value = "B", capacity
 	vol.Target.Format.Type = format
+	if vol.Target.Owner = owner; owner != nil {
+		vol.Allocation = new(uint64) // libvirt reserves the space of a raw volume as root
+	}
 	out, _ := xml.Marshal(vol)
 	return string(out)
 }
@@ -555,7 +588,7 @@ func (c *realConn) CreateBackedVolume(pool, name, format string, capacity uint64
 	if err != nil {
 		return "", err
 	}
-	vol, err := p.StorageVolCreateXML(backedVolumeXML(name, format, capacity, backPath, volumeFormat(desc)), 0)
+	vol, err := p.StorageVolCreateXML(backedVolumeXML(name, format, capacity, backPath, volumeFormat(desc), newVolumeOwner(p)), 0)
 	if err != nil {
 		return "", err
 	}
@@ -564,7 +597,7 @@ func (c *realConn) CreateBackedVolume(pool, name, format string, capacity uint64
 }
 
 // backedVolumeXML describes a new volume that overlays the image at backing.
-func backedVolumeXML(name, format string, capacity uint64, backing, backingFormat string) string {
+func backedVolumeXML(name, format string, capacity uint64, backing, backingFormat string, owner *volumeOwner) string {
 	type fmtAttr struct {
 		Type string `xml:"type,attr"`
 	}
@@ -576,7 +609,8 @@ func backedVolumeXML(name, format string, capacity uint64, backing, backingForma
 			Value uint64 `xml:",chardata"`
 		} `xml:"capacity"`
 		Target struct {
-			Format fmtAttr `xml:"format"`
+			Format fmtAttr      `xml:"format"`
+			Owner  *volumeOwner `xml:"permissions"`
 		} `xml:"target"`
 		Backing struct {
 			Path   string  `xml:"path"`
@@ -584,7 +618,7 @@ func backedVolumeXML(name, format string, capacity uint64, backing, backingForma
 		} `xml:"backingStore"`
 	}{Name: name}
 	vol.Capacity.Unit, vol.Capacity.Value = "B", capacity
-	vol.Target.Format.Type = format
+	vol.Target.Format.Type, vol.Target.Owner = format, owner
 	vol.Backing.Path, vol.Backing.Format.Type = backing, backingFormat
 	out, _ := xml.Marshal(vol)
 	return string(out)
@@ -629,7 +663,7 @@ func (c *realConn) CloneVolume(pool, name, newPool, newName, format string) (str
 	if err != nil {
 		return "", err
 	}
-	vol, err := dst.StorageVolCreateXMLFrom(volumeXML(newName, format, info.Capacity), from, 0)
+	vol, err := dst.StorageVolCreateXMLFrom(volumeXML(newName, format, info.Capacity, newVolumeOwner(dst)), from, 0)
 	if err != nil {
 		return "", err
 	}
