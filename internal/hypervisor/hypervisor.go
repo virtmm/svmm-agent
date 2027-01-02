@@ -79,6 +79,9 @@ type Hypervisor interface {
 	// Usage samples the VMs that are running: one sample each, with cumulative vCPU
 	// time and memory. VMs that are not running have none.
 	Usage(ctx context.Context) ([]*agentv1.VmUsage_Sample, error)
+	// HostUsage reads what the whole host uses, also outside this connection: cumulative CPU
+	// time and memory.
+	HostUsage(ctx context.Context) (*agentv1.HostUsage, error)
 	// Resources lists the virtual networks and storage pools of the connection.
 	Resources(ctx context.Context) (*agentv1.HostResources, error)
 	// Addresses finds the IP addresses of the running VMs (guest agent, DHCP lease, ARP).
@@ -182,6 +185,9 @@ func (Unsupported) VNCEndpoint(context.Context, string) (Endpoint, error) {
 	return Endpoint{}, ErrUnsupported
 }
 func (Unsupported) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
+	return nil, ErrUnsupported
+}
+func (Unsupported) HostUsage(context.Context) (*agentv1.HostUsage, error) {
 	return nil, ErrUnsupported
 }
 func (Unsupported) Resources(context.Context) (*agentv1.HostResources, error) {

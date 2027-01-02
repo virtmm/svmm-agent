@@ -50,6 +50,29 @@ func TestReportsUsageOfRunningVMs(t *testing.T) {
 	}
 }
 
+func TestReportsUsageOfTheHost(t *testing.T) {
+	srv := &fakeServer{got: make(chan *cloudeventsv1.CloudEvent, 256)}
+	hv := fake.New(fake.Config{AgentID: "a1", HostUUID: "h1", Hostname: "kvm1", VMs: 1})
+	a := agent.New(start(t, srv), agent.Options{
+		AgentID: "a1", HeartbeatInterval: time.Hour, UsageInterval: 20 * time.Millisecond, Hypervisor: hv,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = a.Run(ctx) }()
+	var last uint64
+	for range 2 {
+		ev := next(t, srv.got)
+		for ev.GetType() != events.TypeHostUsage {
+			ev = next(t, srv.got)
+		}
+		u, err := events.ParseHostUsage(ev)
+		if err != nil || u.GetCpuTotalNs() <= last || u.GetMemoryTotalBytes() == 0 {
+			t.Fatalf("after %d: %v, %v", last, u, err)
+		}
+		last = u.GetCpuTotalNs()
+	}
+}
+
 // failingUsage counts calls and fails them.
 type failingUsage struct {
 	hypervisor.Unsupported

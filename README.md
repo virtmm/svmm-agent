@@ -68,7 +68,7 @@ Priority: flags > environment > defaults.
 | `-server` | `SVMM_SERVER_ADDR` | `localhost:1139` | gRPC server, `host:port` (name or IP address); without a port, `1139` |
 | `-agent-id` | `AGENT_ID` | `svma-<hostname>` | agent identity; sent as the CloudEvent `source` |
 | `-heartbeat-interval` | `HEARTBEAT_INTERVAL` | `30s` | |
-| `-usage-interval` | `USAGE_INTERVAL` | `10s` | CPU and memory usage reports of running VMs; `0` disables |
+| `-usage-interval` | `USAGE_INTERVAL` | `10s` | CPU and memory usage reports of the running VMs and of the whole host; `0` disables |
 | `-tls-cert` | `SVMM_TLS_CERT` | `/etc/svmm-agent/pki/agent.crt` | agent certificate; its common name must equal the agent id |
 | `-tls-key` | `SVMM_TLS_KEY` | `/etc/svmm-agent/pki/agent.key` | its private key |
 | `-tls-ca` | `SVMM_TLS_CA` | `/etc/svmm-agent/pki/ca.crt` | CA that signed the server certificate; the only CA trusted |

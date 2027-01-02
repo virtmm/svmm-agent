@@ -554,6 +554,19 @@ func (h *Hypervisor) Usage(context.Context) ([]*agentv1.VmUsage_Sample, error) {
 	return out, nil
 }
 
+// started is when the counters of HostUsage were zero.
+var started = time.Now()
+
+// HostUsage fabricates a host of 16 CPUs that are 40 % busy, with 40 of its 64 GiB available.
+func (h *Hypervisor) HostUsage(context.Context) (*agentv1.HostUsage, error) {
+	now := time.Now()
+	total := uint64(now.Sub(started)) * 16
+	return &agentv1.HostUsage{
+		ObservedAt: timestamppb.New(now), CpuTotalNs: total, CpuIdleNs: total / 10 * 6,
+		MemoryTotalBytes: 64 << 30, MemoryAvailableBytes: 40 << 30,
+	}, nil
+}
+
 // Resources reports a default NAT network, an isolated one, and two storage pools whose
 // allocation follows the number of VMs.
 func (h *Hypervisor) Resources(context.Context) (*agentv1.HostResources, error) {

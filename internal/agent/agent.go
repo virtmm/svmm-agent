@@ -175,6 +175,7 @@ func (a *Agent) session(parent context.Context) error {
 
 	if a.opts.UsageInterval > 0 {
 		go a.every(ctx, a.opts.UsageInterval, "usage", out, a.sendUsage)
+		go a.every(ctx, a.opts.UsageInterval, "host usage", out, a.sendHostUsage)
 	}
 	if a.opts.ResourcesInterval > 0 {
 		go a.every(ctx, a.opts.ResourcesInterval, "host resources", out, a.sendResources)
@@ -269,6 +270,21 @@ func (a *Agent) sendUsage(ctx context.Context, out *sender) error {
 		return err
 	}
 	ev, err := events.NewVMUsage(a.Source(), samples, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := out.send(ev); err != nil {
+		return fmt.Errorf("%w: %v", errSend, err)
+	}
+	return nil
+}
+
+func (a *Agent) sendHostUsage(ctx context.Context, out *sender) error {
+	usage, err := a.hypervis.HostUsage(ctx)
+	if err != nil {
+		return err
+	}
+	ev, err := events.NewHostUsage(a.Source(), usage, time.Now())
 	if err != nil {
 		return err
 	}
