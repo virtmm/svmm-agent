@@ -1,9 +1,11 @@
 package libvirt
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
@@ -114,6 +116,9 @@ func (h *Hypervisor) CreateSnapshot(ctx context.Context, cmd *agentv1.CreateSnap
 		if err != nil {
 			return err
 		}
+		if err := h.vmStorageAnswers(ctx, d, cmd.GetMemory()); err != nil {
+			return err
+		}
 		if cmd.GetQuiesce() {
 			flags |= lv.DOMAIN_SNAPSHOT_CREATE_QUIESCE
 			progress.Report(ctx, progress.Update{Step: "freezing", Message: "Freezing", Percent: -1})
@@ -126,6 +131,80 @@ func (h *Hypervisor) CreateSnapshot(ctx context.Context, cmd *agentv1.CreateSnap
 		return nil
 	})
 	return name, err
+}
+
+// vmStorageAnswers is snapshotStorageAnswers for the saved definition and for the one of the running
+// VM: each can have disks the other has not.
+func (h *Hypervisor) vmStorageAnswers(ctx context.Context, d Domain, starts bool) error {
+	saved, err := d.ConfigXML()
+	if err != nil {
+		return err
+	}
+	if err := h.snapshotStorageAnswers(ctx, saved, starts); err != nil {
+		return err
+	}
+	live, err := d.XML()
+	if err != nil || live == saved {
+		return err
+	}
+	return h.snapshotStorageAnswers(ctx, live, starts)
+}
+
+// snapshotStorageAnswers asks the storage of the disks a snapshot can cover and of the images below
+// them, which qemu-img opens too. A CD-ROM, read-only, shareable or snapshot='no' disk only counts
+// when the VM is started or stopped (starts): a snapshot alone does not open it. A snapshot with
+// memory stops the VM, which flushes every disk it writes.
+func (h *Hypervisor) snapshotStorageAnswers(ctx context.Context, domXML string, starts bool) error {
+	c, err := h.connection()
+	if err != nil {
+		return err
+	}
+	list, err := disks(domXML)
+	if err != nil {
+		return err
+	}
+	if !starts {
+		list = slices.DeleteFunc(list, func(dk disk) bool {
+			return dk.Device != "" && dk.Device != "disk" || dk.ReadOnly != nil || dk.Shareable != nil || dk.Snapshot == "no"
+		})
+	}
+	if err := h.disksAnswer(ctx, c, list); err != nil {
+		return err
+	}
+	// The definition does not always list the images below a disk: their headers do.
+	pools := map[string]map[string]VolumeInfo{}
+	for _, dk := range list {
+		path, err := h.imagePath(ctx, c, dk.Source, pools)
+		if errors.Is(err, errNoAnswer) {
+			return err
+		}
+		if err != nil || path == "" {
+			continue // libvirt says what is wrong with it
+		}
+		if err := h.chainAnswers(path, cmp.Or(dk.Driver.Type, "raw")); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// revertStorageAnswers is snapshotStorageAnswers for a revert to the snapshot def. libvirt goes back
+// to the definition kept in an internal snapshot, which can name other disks than the one of now.
+func (h *Hypervisor) revertStorageAnswers(ctx context.Context, d Domain, def libvirtxml.DomainSnapshot, start bool) error {
+	kind, _ := snapshotKind(def)
+	// An external revert starts the VM only when asked to (see revertExternal).
+	starts := start || kind != "external" && (def.State == "running" || def.State == "paused")
+	if err := h.vmStorageAnswers(ctx, d, starts); err != nil {
+		return err
+	}
+	if kind == "external" || def.Domain == nil {
+		return nil
+	}
+	kept, err := def.Domain.Marshal()
+	if err != nil {
+		return err
+	}
+	return h.snapshotStorageAnswers(ctx, kept, starts)
 }
 
 // snapshotDefinition builds the snapshot's definition and the flags that go with it. An internal
@@ -193,6 +272,9 @@ func (h *Hypervisor) RevertSnapshot(ctx context.Context, cmd *agentv1.RevertSnap
 		if err != nil {
 			return err
 		}
+		if err := h.revertStorageAnswers(ctx, d, def, cmd.GetStart()); err != nil {
+			return err
+		}
 		if kind, _ := snapshotKind(def); kind == "external" {
 			c, err := h.connection()
 			if err != nil {
@@ -224,6 +306,11 @@ func (h *Hypervisor) DeleteSnapshot(ctx context.Context, cmd *agentv1.DeleteSnap
 		}
 		if !cmd.GetWithChildren() && !cmd.GetChildrenOnly() && !cmd.GetMetadataOnly() && hasChildren(d, cmd.GetName()) {
 			return fmt.Errorf("%w: snapshot %q has children; delete them too, or delete only its children", hypervisor.ErrInvalidState, cmd.GetName())
+		}
+		if !cmd.GetMetadataOnly() {
+			if err := h.vmStorageAnswers(ctx, d, false); err != nil {
+				return err
+			}
 		}
 		// An external snapshot is merged into the image below it, which libvirt cannot do.
 		if kind, _ := snapshotKind(def); kind == "external" && !cmd.GetMetadataOnly() {

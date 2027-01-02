@@ -24,6 +24,9 @@ func (h *Hypervisor) ChangeVolume(ctx context.Context, cmd *agentv1.ChangeVolume
 	if err != nil {
 		return "", err
 	}
+	if err := h.poolAnswers(ctx, c, cmd.GetPool()); err != nil {
+		return "", err
+	}
 	vols, err := volumesOf(c, cmd.GetPool())
 	if err != nil {
 		return "", err
@@ -34,12 +37,12 @@ func (h *Hypervisor) ChangeVolume(ctx context.Context, cmd *agentv1.ChangeVolume
 		if exists {
 			return "", fmt.Errorf("%w: the volume %s is in %s", hypervisor.ErrAlreadyExists, cmd.GetName(), cmd.GetPool())
 		}
-		return createVolume(c, cmd, vols)
+		return h.createVolume(c, cmd, vols)
 	case agentv1.ChangeVolumeCommand_OP_RESIZE:
 		if !exists {
 			return "", hypervisor.ErrNotFound
 		}
-		if err := volumeInPool(c, cmd.GetPool(), cur.Path); err != nil {
+		if err := h.volumeReady(ctx, c, cmd.GetPool(), cur); err != nil {
 			return "", err
 		}
 		return "", resizeVolume(c, cmd, cur)
@@ -47,10 +50,10 @@ func (h *Hypervisor) ChangeVolume(ctx context.Context, cmd *agentv1.ChangeVolume
 		if !exists {
 			return "", hypervisor.ErrNotFound
 		}
-		if err := volumeInPool(c, cmd.GetPool(), cur.Path); err != nil {
+		if err := h.volumeReady(ctx, c, cmd.GetPool(), cur); err != nil {
 			return "", err
 		}
-		return cloneVolume(ctx, c, cmd, cur, vols)
+		return h.cloneVolume(ctx, c, cmd, cur, vols)
 	case agentv1.ChangeVolumeCommand_OP_DOWNLOAD:
 		return h.downloadVolume(ctx, c, cmd, vols)
 	}
@@ -84,7 +87,19 @@ func volumeInPool(c Conn, pool, volume string) error {
 	return hypervisor.ErrNotFound
 }
 
-// volumesOf lists a pool's volumes by name. An unknown pool is ErrNotFound.
+// volumeReady checks a volume before libvirt opens it: its storage and that of the images below it
+// answer, and it really is in the pool (see volumeInPool).
+func (h *Hypervisor) volumeReady(ctx context.Context, c Conn, pool string, vol VolumeInfo) error {
+	if err := h.answers(ctx, vol.Path); err != nil { // it can be a link to other storage
+		return err
+	}
+	if err := volumeInPool(c, pool, vol.Path); err != nil {
+		return err
+	}
+	return h.chainAnswers(vol.Path, vol.Format)
+}
+
+// volumesOf lists a pool's volumes by name; ask poolAnswers first. An unknown pool is ErrNotFound.
 func volumesOf(c Conn, pool string) (map[string]VolumeInfo, error) {
 	list, _, err := c.ListVolumes(pool, 0)
 	if err != nil {
@@ -100,7 +115,7 @@ func volumesOf(c Conn, pool string) (map[string]VolumeInfo, error) {
 	return out, nil
 }
 
-func createVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, vols map[string]VolumeInfo) (string, error) {
+func (h *Hypervisor) createVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, vols map[string]VolumeInfo) (string, error) {
 	format := cmp.Or(cmd.GetFormat(), "qcow2")
 	switch {
 	case !domainxml.ValidFormat(format):
@@ -126,6 +141,9 @@ func createVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, vols map[string]Volu
 	if !ok {
 		return "", fmt.Errorf("%w: the pool has no backing volume %s", hypervisor.ErrNotFound, cmd.GetBacking())
 	}
+	if err := h.chainAnswers(backing.Path, backing.Format); err != nil {
+		return "", err
+	}
 	return c.CreateBackedVolume(cmd.GetPool(), cmd.GetName(), format, cmd.GetCapacityBytes(), backing.Name)
 }
 
@@ -144,7 +162,7 @@ func resizeVolume(c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo) erro
 	return c.ResizeVolume(cmd.GetPool(), cmd.GetName(), cmd.GetCapacityBytes())
 }
 
-func cloneVolume(ctx context.Context, c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo, vols map[string]VolumeInfo) (string, error) {
+func (h *Hypervisor) cloneVolume(ctx context.Context, c Conn, cmd *agentv1.ChangeVolumeCommand, cur VolumeInfo, vols map[string]VolumeInfo) (string, error) {
 	newPool := cmp.Or(cmd.GetNewPool(), cmd.GetPool())
 	if !domainxml.ValidVolumeName(cmd.GetNewName()) {
 		return "", fmt.Errorf("%w: %q is not a valid name for the copy", errInvalidVolume, cmd.GetNewName())
@@ -155,7 +173,10 @@ func cloneVolume(ctx context.Context, c Conn, cmd *agentv1.ChangeVolumeCommand, 
 	}
 	dest := vols
 	if newPool != cmd.GetPool() {
-		var err error
+		err := h.poolAnswers(ctx, c, newPool)
+		if err != nil {
+			return "", err
+		}
 		if dest, err = volumesOf(c, newPool); err != nil {
 			return "", err
 		}
@@ -170,7 +191,7 @@ func cloneVolume(ctx context.Context, c Conn, cmd *agentv1.ChangeVolumeCommand, 
 	}
 	total := cmp.Or(cur.Allocation, cur.Capacity)
 	progress.Bytes(ctx, "copying", "Copying "+cmd.GetName(), 0, total)
-	stop := watchCopy(ctx, c, newPool, cmd.GetNewName(), total)
+	stop := h.watchCopy(ctx, c, newPool, cmd.GetNewName(), total)
 	defer stop()
 	return c.CloneVolume(cmd.GetPool(), cmd.GetName(), newPool, cmd.GetNewName(), format)
 }

@@ -97,7 +97,7 @@ func (h *Hypervisor) ChangeDisk(ctx context.Context, cmd *agentv1.ChangeDiskComm
 			if cmd.GetOp() == agentv1.ChangeDiskCommand_OP_EDIT {
 				return editDisk(c, cfg, cur, cmd)
 			}
-			return h.removeDisk(c, d, cfg, cur, cmd)
+			return h.removeDisk(ctx, c, d, cfg, cur, cmd)
 		}
 		return hypervisor.ErrUnsupported
 	})
@@ -254,7 +254,7 @@ func editDisk(c Conn, cfg string, cur diskBlock, cmd *agentv1.ChangeDiskCommand)
 	return redefine(c, strings.Replace(cfg, cur.text, x, 1))
 }
 
-func (h *Hypervisor) removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.ChangeDiskCommand) error {
+func (h *Hypervisor) removeDisk(ctx context.Context, c Conn, d Domain, cfg string, cur diskBlock, cmd *agentv1.ChangeDiskCommand) error {
 	src, block := cur.source()
 	var shared imageUsers
 	if cmd.GetDeleteImage() && src != "" && !block {
@@ -262,20 +262,31 @@ func (h *Hypervisor) removeDisk(c Conn, d Domain, cfg string, cur diskBlock, cmd
 			return fmt.Errorf("%w: shut the VM off to delete the image of a disk", hypervisor.ErrInvalidState)
 		}
 		// Everything is checked before the disk goes, so a refusal changes nothing.
+		mine, err := disks(cfg)
+		if err != nil {
+			return err
+		}
+		if err := h.disksAnswer(ctx, c, mine); err != nil {
+			return err
+		}
+		ctx = context.WithoutCancel(ctx) // as in DeleteVM
 		walk := h.chainWalker()
-		var err error
-		if shared, err = usedByOthers(c, cmd.GetVmUuid(), walk); err != nil {
+		if shared, err = h.usedByOthers(ctx, c, cmd.GetVmUuid(), walk); err != nil {
 			return err
 		}
 		rest, err := disks(strings.Replace(cfg, cur.text, "", 1))
 		if err != nil {
 			return err
 		}
-		if reason := neededBy(c, rest, walk)(src); reason != "" && shared.user(src) == "" {
+		why, err := h.neededBy(ctx, c, rest, walk)
+		if err != nil {
+			return err
+		}
+		if reason := why(src); reason != "" && shared.user(src) == "" {
 			return fmt.Errorf("%w: %s cannot be deleted (%s); remove the disk without deleting its image", hypervisor.ErrInUse, src, reason)
 		}
 		if shared.user(src) == "" {
-			builtOn, err := imagesBuiltOn(c, []string{src}, walk)
+			builtOn, err := h.imagesBuiltOn(ctx, c, []string{src}, walk)
 			if err != nil {
 				return err
 			}

@@ -53,7 +53,7 @@ func (e extDisk) above() []string { return e.chain[:e.idx] }
 
 // planExternal works out, for each disk the snapshot covers, where its images are. It refuses what
 // the agent cannot do before anything changes.
-func (h *Hypervisor) planExternal(c Conn, d Domain, def libvirtxml.DomainSnapshot, name string) ([]*extDisk, string, error) {
+func (h *Hypervisor) planExternal(ctx context.Context, c Conn, d Domain, def libvirtxml.DomainSnapshot, name string) ([]*extDisk, string, error) {
 	qemuImg, err := h.findTool("qemu-img")
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: qemu-img is not installed, and external snapshots need it", hypervisor.ErrUnsupported)
@@ -88,6 +88,9 @@ func (h *Hypervisor) planExternal(c Conn, d Domain, def libvirtxml.DomainSnapsho
 				return nil, "", fmt.Errorf("%w: the images of disk %s do not form a chain", hypervisor.ErrInvalidState, sd.Name)
 			}
 			e.chain = append(e.chain, cur)
+			if err := h.answers(ctx, cur); err != nil {
+				return nil, "", err
+			}
 			next, format, err := imagecheck.Backing(run, cur)
 			if err != nil {
 				return nil, "", err
@@ -112,15 +115,23 @@ func (h *Hypervisor) planExternal(c Conn, d Domain, def libvirtxml.DomainSnapsho
 
 // locate finds the pools and volumes of the images a plan touches. Every image must be a volume
 // of a storage pool, because the agent deletes and makes images through libvirt only.
-func locate(c Conn, e *extDisk, deleting bool) error {
+func (h *Hypervisor) locate(ctx context.Context, c Conn, e *extDisk, deleting bool) error {
 	var ok bool
-	if e.pool, e.overlayVol, ok = volumeByPath(c, e.overlay); !ok {
+	var err error
+	if e.pool, e.overlayVol, ok, err = h.volumeByPath(ctx, c, e.overlay); err != nil {
+		return err
+	} else if !ok {
 		return fmt.Errorf("%w: %s is not a volume of a storage pool", hypervisor.ErrInvalidState, e.overlay)
 	}
-	if e.basePool, e.baseVol, ok = volumeByPath(c, e.base); !ok {
+	if e.basePool, e.baseVol, ok, err = h.volumeByPath(ctx, c, e.base); err != nil {
+		return err
+	} else if !ok {
 		return fmt.Errorf("%w: %s is not a volume of a storage pool", hypervisor.ErrInvalidState, e.base)
 	}
 	e.baseFmt = cmp.Or(e.baseFmt, e.baseVol.Format, "qcow2")
+	if err := h.chainAnswers(e.base, e.baseFmt); err != nil {
+		return err
+	}
 	if deleting {
 		return nil
 	}
@@ -128,7 +139,9 @@ func locate(c Conn, e *extDisk, deleting bool) error {
 		return fmt.Errorf("%w: %s and %s are in different pools (%s, %s): the new overlay must be next to its base", hypervisor.ErrInvalidState, e.overlay, e.base, e.pool, e.basePool)
 	}
 	for _, f := range e.chain[:e.idx] {
-		if _, _, ok := volumeByPath(c, f); !ok {
+		if _, _, ok, err := h.volumeByPath(ctx, c, f); err != nil {
+			return err
+		} else if !ok {
 			return fmt.Errorf("%w: %s is not a volume of a storage pool", hypervisor.ErrInvalidState, f)
 		}
 	}
@@ -221,7 +234,7 @@ func (h *Hypervisor) revertExternal(ctx context.Context, c Conn, d Domain, sd sn
 	if def.Memory != nil && def.Memory.Snapshot == "external" && def.Memory.File != "" {
 		return fmt.Errorf("%w: snapshot %q has the guest's memory, which the agent cannot restore", hypervisor.ErrUnsupported, cmd.GetName())
 	}
-	plans, _, err := h.planExternal(c, d, def, cmd.GetName())
+	plans, _, err := h.planExternal(ctx, c, d, def, cmd.GetName())
 	if err != nil {
 		return err
 	}
@@ -229,7 +242,7 @@ func (h *Hypervisor) revertExternal(ctx context.Context, c Conn, d Domain, sd sn
 		return fmt.Errorf("%w: snapshot %q has no disk to go back to", hypervisor.ErrInvalidState, cmd.GetName())
 	}
 	for _, e := range plans {
-		if err := locate(c, e, false); err != nil {
+		if err := h.locate(ctx, c, e, false); err != nil {
 			return err
 		}
 		if vols, err := volumesOf(c, e.pool); err != nil {
@@ -305,7 +318,7 @@ func (h *Hypervisor) deleteExternal(ctx context.Context, c Conn, d Domain, sd sn
 			jobs = append(jobs, job{node: t})
 			continue
 		}
-		plans, qemuImg, err := h.planExternal(c, d, t.def, t.name)
+		plans, qemuImg, err := h.planExternal(ctx, c, d, t.def, t.name)
 		if err != nil {
 			return err
 		}
@@ -315,12 +328,20 @@ func (h *Hypervisor) deleteExternal(ctx context.Context, c Conn, d Domain, sd sn
 			if e.idx != 0 && !h.newerAreMerged(targets, t.name, e) {
 				return fmt.Errorf("%w: snapshot %q is not the newest on disk %s: delete the newer ones first, or with its children", hypervisor.ErrInvalidState, t.name, e.dev)
 			}
-			if err := locate(c, e, true); err != nil {
+			if err := h.locate(ctx, c, e, true); err != nil {
+				return err
+			}
+		}
+		if t.def.Memory != nil && t.def.Memory.File != "" {
+			if err := h.answers(ctx, t.def.Memory.File); err != nil {
 				return err
 			}
 		}
 		jobs = append(jobs, job{node: t, qemu: qemuImg, isExt: true})
 	}
+	// A merge can take longer than the command may: the next one only has the time limit of each
+	// question to the storage.
+	ctx = context.WithoutCancel(ctx)
 	for _, j := range jobs {
 		if !j.isExt {
 			if err := sd.DeleteSnapshot(j.node.name, 0); err != nil {
@@ -360,7 +381,7 @@ func (h *Hypervisor) newerAreMerged(targets []snapNode, name string, e *extDisk)
 // mergeExternal merges the overlay of one external snapshot into the image below it.
 func (h *Hypervisor) mergeExternal(ctx context.Context, c Conn, d Domain, sd snapshotDomain, n snapNode, qemuImg string) error {
 	// The plan is made again here: an earlier merge in the same command changed the chain.
-	plans, _, err := h.planExternal(c, d, n.def, n.name)
+	plans, _, err := h.planExternal(ctx, c, d, n.def, n.name)
 	if err != nil {
 		return err
 	}
@@ -372,7 +393,7 @@ func (h *Hypervisor) mergeExternal(ctx context.Context, c Conn, d Domain, sd sna
 		if e.idx != 0 {
 			return fmt.Errorf("%w: snapshot %q is not the newest on disk %s", hypervisor.ErrInvalidState, n.name, e.dev)
 		}
-		if err := locate(c, e, true); err != nil {
+		if err := h.locate(ctx, c, e, true); err != nil {
 			return err
 		}
 		step(ctx, "merge", "Merging "+e.overlayVol.Name+" into "+e.baseVol.Name)
@@ -392,7 +413,11 @@ func (h *Hypervisor) mergeExternal(ctx context.Context, c Conn, d Domain, sd sna
 		gone = append(gone, n.def.Memory.File)
 	}
 	for _, f := range gone {
-		if err := c.DeleteVolumeByPath(f); err != nil {
+		err := h.answers(ctx, f)
+		if err == nil {
+			err = c.DeleteVolumeByPath(f)
+		}
+		if err != nil {
 			return fmt.Errorf("the snapshot is merged, but %s could not be deleted: %w", f, err)
 		}
 	}

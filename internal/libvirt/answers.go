@@ -1,12 +1,18 @@
 package libvirt
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
+
+	"libvirt.org/go/libvirtxml"
 )
 
 // statfs asks the file system that holds path about itself. An NFS client passes the question on
@@ -88,5 +94,80 @@ func (h *Hypervisor) poolAnswers(ctx context.Context, c Conn, pool string) error
 	if err != nil || dir == "" {
 		return nil
 	}
-	return h.answers(ctx, dir)
+	return h.dirAnswers(ctx, dir)
+}
+
+// listedPoolAnswers is poolAnswers for a pool that ListStoragePools gave, whose directory is known.
+func (h *Hypervisor) listedPoolAnswers(ctx context.Context, p PoolInfo) error {
+	var def libvirtxml.StoragePool
+	if def.Unmarshal(p.XML) != nil || def.Target == nil || def.Target.Path == "" {
+		return nil
+	}
+	return h.dirAnswers(ctx, def.Target.Path)
+}
+
+// dirAnswers is answers for the directory of a pool and for the entries that can lead to other
+// storage, links and directories: libvirt opens each entry when it lists or refreshes the pool.
+// Plain files are not asked. The first entry that gives no answer ends it, so a pool with several
+// costs the time and the thread of one.
+func (h *Hypervisor) dirAnswers(ctx context.Context, dir string) error {
+	if err := h.answers(ctx, dir); err != nil {
+		return err
+	}
+	// The links of a pool of devices are many and point at device nodes, which cannot hang.
+	if strings.HasPrefix(filepath.Clean(dir)+"/", "/dev/") {
+		return nil
+	}
+	entries, err := os.ReadDir(dir) // does not stat the entries
+	if err != nil {
+		return nil // libvirt says what is wrong with it
+	}
+	for _, e := range entries {
+		if e.Type()&(fs.ModeSymlink|fs.ModeDir) != 0 {
+			if err := h.answers(ctx, filepath.Join(dir, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// askPools is listedPoolAnswers for several pools, with the errors in the same order. They are asked
+// at once, so that several that hang cost the time of one.
+func (h *Hypervisor) askPools(ctx context.Context, pools []PoolInfo) []error {
+	errs := make([]error, len(pools))
+	var wg sync.WaitGroup
+	for i, p := range pools {
+		wg.Go(func() { errs[i] = h.listedPoolAnswers(ctx, p) })
+	}
+	wg.Wait()
+	return errs
+}
+
+// disksAnswer is answers for every image the definition gives the disks.
+func (h *Hypervisor) disksAnswer(ctx context.Context, c Conn, list []disk) error {
+	for _, dk := range list {
+		for _, img := range dk.images() {
+			var err error
+			if path := cmp.Or(img.Source.File, img.Source.Dev); path != "" {
+				err = h.answers(ctx, path)
+			} else if img.Source.Pool != "" {
+				err = h.poolAnswers(ctx, c, img.Source.Pool)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// chainAnswers fails when an image below the one at path is on storage that gives no answer:
+// qemu-img opens them all when it copies, grows or merges the image. Any other problem is left for
+// the calls that follow.
+func (h *Hypervisor) chainAnswers(path, format string) error {
+	if _, _, err := h.chainWalker()(path, format); errors.Is(err, errNoAnswer) {
+		return err
+	}
+	return nil
 }

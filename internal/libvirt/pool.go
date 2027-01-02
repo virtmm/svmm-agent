@@ -147,6 +147,9 @@ func (h *Hypervisor) PoolAction(ctx context.Context, name string, action agentv1
 		if !active {
 			return nil
 		}
+		if err := h.poolAnswers(ctx, c, name); err != nil {
+			return err
+		}
 		return p.Stop()
 	case agentv1.PoolActionCommand_ACTION_AUTOSTART_ON:
 		return p.SetAutostart(true)
@@ -156,8 +159,14 @@ func (h *Hypervisor) PoolAction(ctx context.Context, name string, action agentv1
 		if !active {
 			return hypervisor.ErrInvalidState
 		}
+		if err := h.poolAnswers(ctx, c, name); err != nil {
+			return err
+		}
 		return p.Refresh()
 	case agentv1.PoolActionCommand_ACTION_DELETE:
+		if err := h.poolAnswers(ctx, c, name); err != nil {
+			return err
+		}
 		return deletePool(ctx, c, p, name, active, deleteVolumes)
 	}
 	return hypervisor.ErrUnsupported

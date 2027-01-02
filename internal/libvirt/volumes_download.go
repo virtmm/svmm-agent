@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/virtmm/svmm-agent/internal/domainxml"
 	"github.com/virtmm/svmm-agent/internal/hypervisor"
@@ -23,6 +25,9 @@ const maxDownload = 64 << 30
 // filePoolTypes are the pools that keep a volume as a file in a directory, the only ones a file
 // can be put into.
 var filePoolTypes = []string{"dir", "fs", "netfs"}
+
+// downloadPoll is how often the pool is asked for an answer while a download writes to it.
+var downloadPoll = 2 * time.Second
 
 // downloadVolume fetches the image at the command's URL into the pool and answers the path of the
 // volume. The file is written under a hidden temporary name, checked (checksum, then
@@ -60,21 +65,31 @@ func (h *Hypervisor) downloadVolume(ctx context.Context, c Conn, cmd *agentv1.Ch
 	if err != nil {
 		return "", classifyFile(err)
 	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
+	abandoned := false // the file is left to the goroutine that still writes it
+	defer func() {
+		// Storage that hangs keeps the file: removing it would wait too.
+		if !abandoned && h.answers(context.WithoutCancel(ctx), dir) == nil {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
 
-	_, err = imagefetch.Fetch(ctx, imagefetch.Options{
+	abandoned, err = h.fetch(ctx, dir, tmp, imagefetch.Options{
 		URL: cmd.GetUrl(), SHA256: cmd.GetSha256(), MaxBytes: limit, Client: h.httpClient,
 		Progress: func(done, total int64) {
 			progress.Bytes(ctx, "downloading", "Downloading "+cmd.GetName(), uint64(done), uint64(total))
 		},
-	}, tmp)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+	})
+	if abandoned {
+		return "", err
 	}
 	if err != nil {
 		return "", classifyDownload(err, limit, available)
 	}
 
+	// The storage can have stopped answering during a long download.
+	if err := h.answers(context.WithoutCancel(ctx), dir); err != nil {
+		return "", err
+	}
 	// No cap on the virtual size: a qcow2 is sparse, and its size is only a claim.
 	run := h.imageRunner(context.Background(), qemuImg)
 	if err := imagecheck.Check(run, tmp.Name(), format, 0); err != nil {
@@ -94,6 +109,61 @@ func (h *Hypervisor) downloadVolume(ctx context.Context, c Conn, cmd *agentv1.Ch
 	_ = os.Remove(tmp.Name()) // before the refresh, which would list it as a volume
 	refreshPool(c, cmd.GetPool())
 	return final, nil
+}
+
+// fetch downloads into tmp, a file in dir, and closes it. A write to storage that stops answering
+// has no time limit, so the download runs aside while dir is asked again and again. Without an
+// answer the command gives up (abandoned): the download is cancelled, and removes the file itself
+// once the storage lets it go.
+func (h *Hypervisor) fetch(ctx context.Context, dir string, tmp *os.File, o imagefetch.Options) (abandoned bool, err error) {
+	fetching, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var mu sync.Mutex // for gone, and so that no progress is reported once the command has returned
+	gone := false
+	report := o.Progress
+	o.Progress = func(done, total int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !gone {
+			report(done, total)
+		}
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := imagefetch.Fetch(fetching, o, tmp)
+		if cerr := tmp.Close(); err == nil {
+			err = cerr
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if gone {
+			_ = os.Remove(tmp.Name())
+		}
+		result <- err
+	}()
+	tick := time.NewTicker(downloadPoll)
+	defer tick.Stop()
+	for {
+		select {
+		case err := <-result:
+			return false, err
+		case <-tick.C:
+		}
+		// Not ctx: its deadline passing is not the storage's fault.
+		silent := h.answers(context.WithoutCancel(ctx), dir)
+		if silent == nil {
+			continue
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		select {
+		case err := <-result: // it ended while we asked
+			return false, err
+		default:
+		}
+		gone = true
+		return true, silent
+	}
 }
 
 // filePool answers the directory of a pool that keeps files, and the room left in it. Other

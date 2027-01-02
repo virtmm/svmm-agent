@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -161,6 +164,53 @@ func TestAMissingFileAsksItsDirectory(t *testing.T) {
 	h.statfs = statfs
 	if err := h.answers(t.Context(), filepath.Join(t.TempDir(), "none")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAPoolAsksItsLinksAndDirectories(t *testing.T) {
+	dir := t.TempDir()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.WriteFile(filepath.Join(dir, "a.img"), nil, 0o600))
+	must(os.Mkdir(filepath.Join(dir, "b"), 0o700))
+	must(os.Symlink("/nowhere", filepath.Join(dir, "c-broken")))
+	must(os.Symlink("/nfs/x.img", filepath.Join(dir, "d-hung")))
+	must(os.Symlink("/nfs/y.img", filepath.Join(dir, "e-hung")))
+	h, calls := hungHypervisor(t)
+	hung := h.statfs
+	var mu sync.Mutex
+	var asked []string
+	h.statfs = func(p string) error {
+		mu.Lock()
+		asked = append(asked, strings.TrimPrefix(p, dir))
+		mu.Unlock()
+		if strings.HasSuffix(p, "-hung") {
+			return hung(p)
+		}
+		return statfs(p)
+	}
+	defer func(d time.Duration) { infoTimeout = d }(infoTimeout)
+	infoTimeout = 50 * time.Millisecond
+	pool := PoolInfo{XML: `<pool type="dir"><target><path>` + dir + `</path></target></pool>`}
+	err := h.listedPoolAnswers(t.Context(), pool)
+	if !errors.Is(err, errNoAnswer) || !strings.Contains(err.Error(), "d-hung") || calls.Load() != 1 {
+		t.Errorf("err = %v, %d calls wait", err, calls.Load())
+	}
+	mu.Lock()
+	// The broken link is no error; as its target is missing, its directory is asked too.
+	if want := []string{"", "/b", "/c-broken", "", "/d-hung"}; !slices.Equal(asked, want) {
+		t.Errorf("asked %q, want %q", asked, want)
+	}
+	asked = nil
+	mu.Unlock()
+	// A directory that gives no answer is not read.
+	h.statfs = hung
+	if err := h.dirAnswers(t.Context(), filepath.Join(dir, "b")); !errors.Is(err, errNoAnswer) {
+		t.Error(err)
 	}
 }
 

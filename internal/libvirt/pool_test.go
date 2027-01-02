@@ -96,6 +96,8 @@ func (h lateHandle) Refresh() error {
 	return nil
 }
 
+func (h lateHandle) TargetPath() (string, error) { return "", nil }
+
 func (c *fakeConn) LookupPool(name string) (libvirt.StoragePool, error) {
 	p, ok := c.pools[name]
 	if !ok && c.lateVols != nil {

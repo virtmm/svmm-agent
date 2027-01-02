@@ -40,10 +40,22 @@ func (h *Hypervisor) DeleteVM(ctx context.Context, uuid string, removeStorage bo
 	if err != nil {
 		return out, err
 	}
+	if removeStorage || len(paths) > 0 || snapshotFiles {
+		mine, err := disks(cfg)
+		if err != nil {
+			return out, err
+		}
+		if err := h.disksAnswer(ctx, c, mine); err != nil {
+			return out, err
+		}
+	}
+	// Reading many images and deleting can take longer than the command may, and a deadline that has
+	// passed is not storage that hangs: from here on each question to the storage has its own limit.
+	ctx = context.WithoutCancel(ctx)
 	walk := h.chainWalker()
 	var shared imageUsers
 	if removeStorage || len(paths) > 0 || snapshotFiles {
-		if shared, err = usedByOthers(c, uuid, walk); err != nil {
+		if shared, err = h.usedByOthers(ctx, c, uuid, walk); err != nil {
 			return out, err
 		}
 	}
@@ -56,7 +68,7 @@ func (h *Hypervisor) DeleteVM(ctx context.Context, uuid string, removeStorage bo
 		}
 		if len(owned) > 0 {
 			var needed []string
-			if owned, needed, err = keepNeeded(c, cfg, owned, walk); err != nil {
+			if owned, needed, err = h.keepNeeded(ctx, c, cfg, owned, walk); err != nil {
 				return out, err
 			}
 			kept = append(kept, needed...)
@@ -67,12 +79,15 @@ func (h *Hypervisor) DeleteVM(ctx context.Context, uuid string, removeStorage bo
 	// The files of the snapshots go with the VM when asked: the base images of the disks that are
 	// deleted, the overlays the snapshots made and their memory files.
 	if snapshotFiles {
-		more, kept := snapshotOwned(c, shared, d, cfg, owned, walk)
+		more, kept, err := h.snapshotOwned(ctx, c, shared, d, cfg, owned, walk)
+		if err != nil {
+			return out, err
+		}
 		owned = append(owned, more...)
 		out.Kept = append(out.Kept, kept...)
 	}
 	if len(owned) > 0 {
-		builtOn, err := imagesBuiltOn(c, owned, walk)
+		builtOn, err := h.imagesBuiltOn(ctx, c, owned, walk)
 		if err != nil {
 			return out, err
 		}
@@ -118,7 +133,7 @@ func (h *Hypervisor) DeleteVM(ctx context.Context, uuid string, removeStorage bo
 			keep(path, top+" was not deleted and may need it")
 			continue
 		}
-		if err := deleteByPath(c, path); err != nil {
+		if err := h.deleteByPath(ctx, c, path); err != nil {
 			keep(path, err.Error())
 			continue
 		}
@@ -150,6 +165,9 @@ func deleteOrder(domainXML string, owned []string, walk chainWalk) ([]string, ma
 			}
 		}
 		below, data, err := walk(path, format)
+		if errors.Is(err, errNoAnswer) {
+			return nil, nil, err
+		}
 		for _, f := range append(below, data...) {
 			if !slices.Contains(files, f) {
 				files = append(files, f)
@@ -177,10 +195,12 @@ func deleteOrder(domainXML string, owned []string, walk chainWalk) ([]string, ma
 
 // disk is what the agent needs of a <disk> element to decide whether it can be deleted.
 type disk struct {
-	Type   string      `xml:"type,attr"`
-	Device string      `xml:"device,attr"`
-	Driver imageFormat `xml:"driver"`
-	Source imageSource `xml:"source"`
+	Type   string `xml:"type,attr"`
+	Device string `xml:"device,attr"`
+	// Snapshot is "no" for a disk that snapshots leave out.
+	Snapshot string      `xml:"snapshot,attr"`
+	Driver   imageFormat `xml:"driver"`
+	Source   imageSource `xml:"source"`
 	// Backing is the chain of images below the disk's own (the base images of external
 	// snapshots), which libvirt lists in the definition.
 	Backing *backing `xml:"backingStore"`
@@ -209,13 +229,21 @@ type imageSource struct {
 	Volume string `xml:"volume,attr"`
 }
 
-// path is the path of the image on this host, or "" when it has none (an empty drive, a network
-// disk). pools keeps the volumes of the pools already listed.
-func (s imageSource) path(c Conn, pools map[string]map[string]VolumeInfo) (string, error) {
+// imagePath is the path of the image on this host, or "" when it has none (an empty drive, a network
+// disk). Its storage has answered, so the path can be followed. pools keeps the volumes of the pools
+// already listed.
+func (h *Hypervisor) imagePath(ctx context.Context, c Conn, s imageSource, pools map[string]map[string]VolumeInfo) (string, error) {
 	if s.Volume == "" {
-		return cmp.Or(s.File, s.Dev), nil
+		path := cmp.Or(s.File, s.Dev)
+		if path == "" {
+			return "", nil
+		}
+		return path, h.answers(ctx, path)
 	}
 	if pools[s.Pool] == nil {
+		if err := h.poolAnswers(ctx, c, s.Pool); err != nil {
+			return "", err
+		}
 		vols, err := volumesOf(c, s.Pool)
 		if err != nil {
 			// Not wrapped: a missing pool here is not the "not found" of the command.
@@ -227,7 +255,7 @@ func (s imageSource) path(c Conn, pools map[string]map[string]VolumeInfo) (strin
 	if path == "" {
 		return "", fmt.Errorf("the pool %s has no volume %s", s.Pool, s.Volume)
 	}
-	return path, nil
+	return path, h.answers(ctx, path) // it can be a link to other storage
 }
 
 // images is every image the definition gives the disk: its own first, the chain below it, and the
@@ -340,7 +368,8 @@ func (u imageUsers) user(path string) string {
 }
 
 // realPath is path with symbolic links resolved, or path itself when it cannot be followed.
-// Like any look at a file, it has no time limit and can wait for a hung NFS mount.
+// Like any look at a file, it has no time limit and can wait for a hung NFS mount: ask answers
+// before a path goes into or is looked up in imageUsers.
 func realPath(path string) string {
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		return real
@@ -355,7 +384,7 @@ type usedImage struct{ vm, path, format string }
 // the disks, the chains below them and the targets of block copies, in the saved definition and
 // in the running one (a paused VM can keep a disk the saved definition lost). It fails when a VM
 // cannot be read, because then nobody can say what that VM needs.
-func namedImages(c Conn, skip string) (imageUsers, []usedImage, error) {
+func (h *Hypervisor) namedImages(ctx context.Context, c Conn, skip string) (imageUsers, []usedImage, error) {
 	doms, err := c.ListDomains()
 	if err != nil {
 		return nil, nil, fmt.Errorf("listing the VMs that may use the image: %w", err)
@@ -387,7 +416,7 @@ func namedImages(c Conn, skip string) (imageUsers, []usedImage, error) {
 		}
 		for _, dk := range dks {
 			for _, img := range dk.images() {
-				path, err := img.Source.path(c, pools)
+				path, err := h.imagePath(ctx, c, img.Source, pools)
 				if err != nil {
 					return nil, nil, imageUnread(vm, err)
 				}
@@ -421,7 +450,8 @@ func allDisks(d Domain) ([]disk, error) {
 
 // imageUnread says that an image of the VM cannot be read, and the way out.
 func imageUnread(vm string, err error) error {
-	if errors.Is(err, hypervisor.ErrUnsupported) { // no qemu-img: not the VM's fault
+	// No qemu-img, or storage that does not answer: not the VM's fault.
+	if errors.Is(err, hypervisor.ErrUnsupported) || errors.Is(err, errNoAnswer) {
 		return fmt.Errorf("cannot tell which images %s uses: %w", vm, err)
 	}
 	return fmt.Errorf("cannot tell which images %s uses: %w; repair or delete that VM first (it can be deleted without its storage)", vm, err)
@@ -444,8 +474,8 @@ func (u imageUsers) addChains(named []usedImage, walk chainWalk) error {
 }
 
 // usedByOthers is the images the other VMs of this host need.
-func usedByOthers(c Conn, uuid string, walk chainWalk) (imageUsers, error) {
-	users, named, err := namedImages(c, uuid)
+func (h *Hypervisor) usedByOthers(ctx context.Context, c Conn, uuid string, walk chainWalk) (imageUsers, error) {
+	users, named, err := h.namedImages(ctx, c, uuid)
 	if err != nil {
 		return nil, err
 	}
@@ -461,6 +491,7 @@ type chainWalk func(path, format string) (below, data []string, err error)
 // content is the guest's, which could write the header of another format there. Only absolute
 // paths are followed, never a URL or a json: description. A relative data file is an error too: QEMU
 // does not look for it next to the image. The file there is listed all the same, as the likely one.
+// A file on storage that gives no answer is errNoAnswer, and is not listed.
 func (h *Hypervisor) chainWalker() chainWalk {
 	qemuImg, toolErr := h.findTool("qemu-img")
 	run := h.imageRunner(context.Background(), qemuImg)
@@ -479,7 +510,19 @@ func (h *Hypervisor) chainWalker() chainWalk {
 			b, ok := read[image{cur, format}]
 			if !ok {
 				b.file, b.format, b.data, b.err = imagecheck.References(run, cur, format)
+				for _, f := range append([]string{b.file}, b.data...) {
+					if f == "" || b.err != nil {
+						continue
+					}
+					if !filepath.IsAbs(f) {
+						f = filepath.Join(filepath.Dir(cur), f)
+					}
+					b.err = h.answers(context.Background(), f)
+				}
 				read[image{cur, format}] = b
+			}
+			if errors.Is(b.err, errNoAnswer) {
+				return out, data, b.err
 			}
 			for _, d := range b.data {
 				if filepath.IsAbs(d) {
@@ -506,8 +549,8 @@ func (h *Hypervisor) chainWalker() chainWalk {
 
 // imagesBuiltOn says which image of the pools is built on each path to delete, by the path. The images
 // that no VM uses count too; those that are deleted as well do not. Only the pools that hold one of
-// the paths are read.
-func imagesBuiltOn(c Conn, deleting []string, walk chainWalk) (imageUsers, error) {
+// the paths are read: one of those that gives no answer is an error.
+func (h *Hypervisor) imagesBuiltOn(ctx context.Context, c Conn, deleting []string, walk chainWalk) (imageUsers, error) {
 	gone := imageUsers{}
 	for _, path := range deleting {
 		gone.add(path, path)
@@ -517,9 +560,14 @@ func imagesBuiltOn(c Conn, deleting []string, walk chainWalk) (imageUsers, error
 	if err != nil {
 		return nil, fmt.Errorf("listing the pools of the images: %w", err)
 	}
+	pools = slices.DeleteFunc(slices.Clone(pools), func(p PoolInfo) bool { return !p.Active })
+	silent := h.askPools(ctx, pools)
 	users := imageUsers{}
-	for _, p := range pools {
-		if !p.Active {
+	for i, p := range pools {
+		if silent[i] != nil {
+			if slices.ContainsFunc(deleting, func(path string) bool { return mayHold(p.XML, path) || mayHold(p.XML, realPath(path)) }) {
+				return nil, fmt.Errorf("cannot tell which images are built on others: %w", silent[i])
+			}
 			continue
 		}
 		vols, _, err := c.ListVolumes(p.Name, 0)
@@ -576,20 +624,24 @@ func (u imageUsers) addVolumes(vols []VolumeInfo, skip func(path string) bool, w
 }
 
 // neededBy answers why an image must be left for the disks that stay: one of them needs it (its image,
-// its chain or their data files), or one cannot be read and nobody can say. "" when it may go.
-func neededBy(c Conn, staying []disk, walk chainWalk) func(path string) string {
+// its chain or their data files), or one cannot be read and nobody can say. "" when it may go. Storage
+// that gives no answer is an error.
+func (h *Hypervisor) neededBy(ctx context.Context, c Conn, staying []disk, walk chainWalk) (func(path string) string, error) {
 	needs := imageUsers{}
 	unread := ""
 	pools := map[string]map[string]VolumeInfo{}
 	for _, dk := range staying {
 		for _, img := range dk.images() {
-			path, err := img.Source.path(c, pools)
+			path, err := h.imagePath(ctx, c, img.Source, pools)
 			if err == nil && path == "" {
 				continue
 			}
 			var below, data []string
 			if err == nil {
 				below, data, err = walk(path, img.Format.Type)
+			}
+			if errors.Is(err, errNoAnswer) {
+				return nil, err
 			}
 			if err != nil {
 				unread = cmp.Or(path, img.Source.Volume)
@@ -607,19 +659,22 @@ func neededBy(c Conn, staying []disk, walk chainWalk) func(path string) string {
 			return "a disk that stays may need it: " + unread + " cannot be read"
 		}
 		return ""
-	}
+	}, nil
 }
 
 // keepNeeded takes out of owned the images that the disks of the VM that stay need. The second list
 // says why.
-func keepNeeded(c Conn, domainXML string, owned []string, walk chainWalk) (free, kept []string, err error) {
+func (h *Hypervisor) keepNeeded(ctx context.Context, c Conn, domainXML string, owned []string, walk chainWalk) (free, kept []string, err error) {
 	mine, err := disks(domainXML)
 	if err != nil {
 		return nil, nil, err
 	}
-	why := neededBy(c, slices.DeleteFunc(mine, func(dk disk) bool {
+	why, err := h.neededBy(ctx, c, slices.DeleteFunc(mine, func(dk disk) bool {
 		return dk.Type == "file" && slices.Contains(owned, dk.Source.File)
 	}), walk)
+	if err != nil {
+		return nil, nil, err
+	}
 	for _, path := range owned {
 		if reason := why(path); reason != "" {
 			kept = append(kept, path+" ("+reason+")")
@@ -634,10 +689,11 @@ func keepNeeded(c Conn, domainXML string, owned []string, walk chainWalk) (free,
 // every disk that is deleted, and the overlay and memory files the snapshots name. Never a file
 // another VM uses, nor one a disk that stays needs (its image and its own chain); when the chain of
 // a disk that stays cannot be read, no file at all. The second list says why a file was left.
-func snapshotOwned(c Conn, shared imageUsers, d Domain, cfg string, owned []string, walk chainWalk) (files, kept []string) {
+// Storage that gives no answer is an error.
+func (h *Hypervisor) snapshotOwned(ctx context.Context, c Conn, shared imageUsers, d Domain, cfg string, owned []string, walk chainWalk) (files, kept []string, err error) {
 	mine, err := disks(cfg)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	deleting := map[string]bool{}
 	for _, p := range owned {
@@ -648,14 +704,20 @@ func snapshotOwned(c Conn, shared imageUsers, d Domain, cfg string, owned []stri
 	for _, dk := range mine {
 		if top := dk.Source.File; dk.Type == "file" && deleting[top] {
 			// The data files are not taken: only the images say they are the VM's.
-			below, _, _ := walk(top, dk.Driver.Type)
+			below, _, err := walk(top, dk.Driver.Type)
+			if errors.Is(err, errNoAnswer) {
+				return nil, nil, err
+			}
 			candidates = append(candidates, dk.chain()...)
 			candidates = append(candidates, below...)
 			continue
 		}
 		staying = append(staying, dk)
 	}
-	why := neededBy(c, staying, walk)
+	why, err := h.neededBy(ctx, c, staying, walk)
+	if err != nil {
+		return nil, nil, err
+	}
 	if det, ok := d.(domainDetails); ok {
 		if snaps, err := det.Snapshots(); err == nil {
 			for _, s := range snaps {
@@ -679,9 +741,13 @@ func snapshotOwned(c Conn, shared imageUsers, d Domain, cfg string, owned []stri
 	seen := map[string]bool{}
 	sort.Strings(candidates)
 	for _, f := range candidates {
-		switch {
-		case seen[f] || deleting[f]:
+		if seen[f] || deleting[f] {
 			continue
+		}
+		if err := h.answers(ctx, f); err != nil {
+			return nil, nil, err
+		}
+		switch {
 		case why(f) != "":
 			kept = append(kept, f+" ("+why(f)+")")
 		case shared.user(f) != "":
@@ -691,5 +757,5 @@ func snapshotOwned(c Conn, shared imageUsers, d Domain, cfg string, owned []stri
 		}
 		seen[f] = true
 	}
-	return files, kept
+	return files, kept, nil
 }

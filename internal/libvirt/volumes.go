@@ -29,9 +29,12 @@ func isNoStorage(err error) bool {
 }
 
 // Volumes lists the volumes of a pool, at most MaxVolumes, ordered by name.
-func (h *Hypervisor) Volumes(_ context.Context, pool string) (*agentv1.PoolVolumes, error) {
+func (h *Hypervisor) Volumes(ctx context.Context, pool string) (*agentv1.PoolVolumes, error) {
 	c, err := h.connection()
 	if err != nil {
+		return nil, err
+	}
+	if err := h.poolAnswers(ctx, c, pool); err != nil {
 		return nil, err
 	}
 	vols, truncated, err := c.ListVolumes(pool, MaxVolumes)
@@ -53,10 +56,22 @@ func (h *Hypervisor) Volumes(_ context.Context, pool string) (*agentv1.PoolVolum
 
 // DeleteVolume deletes a volume that no VM of this host and no image of its pool needs. A volume in
 // use gives ErrInUse, naming the VM or the image.
-func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
+func (h *Hypervisor) DeleteVolume(ctx context.Context, pool, name string) error {
 	c, err := h.connection()
 	if err != nil {
 		return err
+	}
+	pools, err := c.ListStoragePools()
+	if err != nil {
+		return err
+	}
+	for _, p := range pools {
+		if p.Name != pool {
+			continue
+		}
+		if err := h.listedPoolAnswers(ctx, p); err != nil {
+			return err
+		}
 	}
 	refreshPool(c, pool) // an overlay that libvirt has not seen yet counts too
 	vols, _, err := c.ListVolumes(pool, 0)
@@ -76,10 +91,13 @@ func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
 	if !found {
 		return hypervisor.ErrNotFound
 	}
+	if err := h.answers(ctx, path); err != nil { // it can be a link to other storage
+		return err
+	}
 	if err := volumeInPool(c, pool, path); err != nil {
 		return err
 	}
-	if err := h.checkUnused(c, path, vols); err != nil {
+	if err := h.checkUnused(ctx, c, path, vols); err != nil {
 		return err
 	}
 	if err := c.DeleteVolume(pool, name); err != nil {
@@ -93,9 +111,11 @@ func (h *Hypervisor) DeleteVolume(_ context.Context, pool, name string) error {
 
 // checkUnused refuses a volume of the pool that a VM of this host needs, as a disk or below one, or
 // that another image of the pool is built on. It also refuses when a VM, or the image of one, cannot
-// be read. An image that no VM uses and cannot be read does not count.
-func (h *Hypervisor) checkUnused(c Conn, path string, vols []VolumeInfo) error {
-	users, named, err := namedImages(c, "")
+// be read. An image that no VM uses and cannot be read does not count, unless its storage gives no
+// answer.
+func (h *Hypervisor) checkUnused(ctx context.Context, c Conn, path string, vols []VolumeInfo) error {
+	ctx = context.WithoutCancel(ctx) // as in DeleteVM
+	users, named, err := h.namedImages(ctx, c, "")
 	if err != nil {
 		return err
 	}
